@@ -1,12 +1,15 @@
 """
-Gold FAST INTRADAY bot (scalping-style), ONE-SHOT version for GitHub Actions.
+Gold M15 scalp bot, ONE-SHOT version for GitHub Actions (v6). Run every 5 min.
 
-Idea (M5 candles):
-  - Trend filter : price above EMA50 -> only BUY, below -> only SELL
-  - Entry        : RSI(14) pullback that turns back (crosses 40 up / 60 down)
-  - Exits        : ATR-based stop loss and take profit, set on every order
-  - Session      : Mon-Fri 07:00-20:00 UTC only; everything is closed after 20:00
-  - Safety       : one position at a time, spread filter, DEMO server only
+ENTRY (checked once, right after each M15 candle closes):
+  BUY  : close > EMA20 > EMA50, bullish candle, RSI(14) between 45 and 68
+  SELL : close < EMA20 < EMA50, bearish candle, RSI(14) between 32 and 55
+EXIT (checked on every 5-minute run while a position is open):
+  - "peak"  : BUY closes when M5 RSI >= 70, SELL closes when M5 RSI <= 30
+  - time    : closes after MAX_HOLD_MIN minutes
+  - ATR stop loss / take profit are also set on every order
+  - everything is closed after 20:00 UTC
+SAFETY: one position at a time, spread filter, DEMO server only.
 
 MODE (env var): normal (default) | heartbeat | test_trade
 Keys come from GitHub Secrets. Educational code, no profit guarantee.
@@ -18,11 +21,15 @@ from datetime import datetime, timezone, timedelta
 import requests
 
 EPIC = "GOLD"                  # verify with GET /api/v1/markets?searchTerm=gold
-RESOLUTION = "MINUTE_5"
-CANDLE_MIN = 5
-EMA_LEN, RSI_LEN, ATR_LEN = 50, 14, 14
-RSI_BUY_LEVEL, RSI_SELL_LEVEL = 40, 60
-SL_ATR, TP_ATR = 1.0, 1.5      # stop / target as multiples of ATR
+RES_ENTRY, ENTRY_MIN = "MINUTE_15", 15
+RES_EXIT = "MINUTE_5"
+EMA_FAST, EMA_SLOW, RSI_LEN, ATR_LEN = 20, 50, 14, 14
+BUY_RSI = (45, 68)
+SELL_RSI = (32, 55)
+PEAK_RSI_HIGH, PEAK_RSI_LOW = 70, 30
+SL_ATR, TP_ATR = 1.0, 1.5
+MAX_HOLD_MIN = int(os.getenv("MAX_HOLD_MIN", "30"))
+ENTRY_WINDOW_MIN = 7           # only enter shortly after a candle closes
 MAX_SPREAD = float(os.getenv("MAX_SPREAD", "1.0"))   # price units
 SESSION_START, SESSION_END = 7, 20                   # UTC hours
 SIZE = float(os.getenv("SIZE", "0.1"))
@@ -30,7 +37,6 @@ DRY_RUN = os.getenv("DRY_RUN", "true").lower() != "false"
 MODE = os.getenv("MODE", "normal")
 
 BASE = "https://demo-api-capital.backend-capital.com"   # DEMO server
-PRICES_PATH = f"/api/v1/prices/{EPIC}"                  # check in the docs
 
 API_KEY = os.environ["CAP_API_KEY"]
 EMAIL = os.environ["CAP_EMAIL"]
@@ -77,15 +83,16 @@ def api(method, path, **kw):
 
 
 # ---------------- market data & indicators ----------------
-def get_candles():
-    data = api("GET", PRICES_PATH,
-               params={"resolution": RESOLUTION, "max": 150})
+def get_candles(resolution, count=150):
+    data = api("GET", f"/api/v1/prices/{EPIC}",
+               params={"resolution": resolution, "max": count})
     out = []
     for c in data["prices"][:-1]:            # drop the still-open candle
         def mid(k, c=c):
             return (c[k]["bid"] + c[k]["ask"]) / 2
         out.append({
             "t": c.get("snapshotTimeUTC") or c.get("snapshotTime"),
+            "o": mid("openPrice"),
             "c": mid("closePrice"),
             "h": mid("highPrice"),
             "l": mid("lowPrice"),
@@ -102,23 +109,17 @@ def ema(values, n):
     return e
 
 
-def rsi_series(closes, n):
+def rsi_last(closes, n):
     gains, losses = [], []
     for i in range(1, len(closes)):
         d = closes[i] - closes[i - 1]
         gains.append(max(d, 0))
         losses.append(max(-d, 0))
-
-    def val(ag, al):
-        return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
-
     ag, al = sum(gains[:n]) / n, sum(losses[:n]) / n
-    out = [val(ag, al)]
     for i in range(n, len(gains)):
         ag = (ag * (n - 1) + gains[i]) / n
         al = (al * (n - 1) + losses[i]) / n
-        out.append(val(ag, al))
-    return out
+    return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
 
 
 def atr(candles, n):
@@ -129,27 +130,28 @@ def atr(candles, n):
     return sum(trs[-n:]) / n
 
 
-def signal(candles):
-    closes = [c["c"] for c in candles]
-    trend_up = closes[-1] > ema(closes, EMA_LEN)
-    r = rsi_series(closes, RSI_LEN)
-    prev, now = r[-2], r[-1]
-    if trend_up and prev < RSI_BUY_LEVEL <= now:
+def entry_signal(c15):
+    closes = [x["c"] for x in c15]
+    last = c15[-1]
+    e20, e50 = ema(closes, EMA_FAST), ema(closes, EMA_SLOW)
+    r = rsi_last(closes, RSI_LEN)
+    bullish = last["c"] > last["o"]
+    if last["c"] > e20 > e50 and bullish and BUY_RSI[0] <= r <= BUY_RSI[1]:
         return "BUY"
-    if (not trend_up) and prev > RSI_SELL_LEVEL >= now:
+    if last["c"] < e20 < e50 and (not bullish) \
+            and SELL_RSI[0] <= r <= SELL_RSI[1]:
         return "SELL"
     return None
 
 
-def candle_is_fresh(t):
-    """Only act if the last completed candle closed a moment ago."""
+def candle_is_fresh(t, minutes):
     try:
         opened = datetime.fromisoformat(t).replace(tzinfo=timezone.utc)
     except Exception:
         return True
-    closed = opened + timedelta(minutes=CANDLE_MIN)
+    closed = opened + timedelta(minutes=minutes)
     age = datetime.now(timezone.utc) - closed
-    return age <= timedelta(minutes=CANDLE_MIN + 1)
+    return age <= timedelta(minutes=ENTRY_WINDOW_MIN)
 
 
 # ---------------- orders ----------------
@@ -168,10 +170,41 @@ def open_positions():
             if p["market"]["epic"] == EPIC]
 
 
+def close_position(deal_id):
+    api("DELETE", f"/api/v1/positions/{deal_id}")
+
+
+def held_minutes(pos):
+    try:
+        created = datetime.fromisoformat(pos["createdDateUTC"]) \
+            .replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - created).total_seconds() / 60
+    except Exception:
+        return 0
+
+
+def manage_exits(positions):
+    c5 = get_candles(RES_EXIT)
+    r5 = rsi_last([x["c"] for x in c5], RSI_LEN)
+    for p in positions:
+        pos = p["position"]
+        d = pos["direction"]
+        reason = None
+        if d == "BUY" and r5 >= PEAK_RSI_HIGH:
+            reason = f"peak reached (M5 RSI {r5:.0f})"
+        elif d == "SELL" and r5 <= PEAK_RSI_LOW:
+            reason = f"peak reached (M5 RSI {r5:.0f})"
+        elif held_minutes(pos) >= MAX_HOLD_MIN:
+            reason = f"time limit ({MAX_HOLD_MIN} min)"
+        if reason:
+            close_position(pos["dealId"])
+            notify(f"Closed {d} {EPIC}: {reason}")
+
+
 def close_all():
     n = 0
     for p in open_positions():
-        api("DELETE", f"/api/v1/positions/{p['position']['dealId']}")
+        close_position(p["position"]["dealId"])
         n += 1
     if n:
         notify(f"Closed {n} position(s) (end of session).")
@@ -196,21 +229,21 @@ def in_session(now):
 
 
 # ---------------- modes ----------------
-def heartbeat(candles):
-    closes = [c["c"] for c in candles]
-    e = ema(closes, EMA_LEN)
-    r = rsi_series(closes, RSI_LEN)[-1]
-    a = atr(candles, ATR_LEN)
-    trend = "up" if closes[-1] > e else "down"
-    notify(f"Bot alive | {EPIC} {closes[-1]:.2f} | trend {trend} "
-           f"(EMA{EMA_LEN} {e:.2f}) | RSI {r:.0f} | ATR {a:.2f} | "
+def heartbeat(c15):
+    closes = [x["c"] for x in c15]
+    e20, e50 = ema(closes, EMA_FAST), ema(closes, EMA_SLOW)
+    trend = "up" if closes[-1] > e20 > e50 else \
+        "down" if closes[-1] < e20 < e50 else "mixed"
+    notify(f"Bot alive | {EPIC} {closes[-1]:.2f} | M15 trend {trend} | "
+           f"RSI {rsi_last(closes, RSI_LEN):.0f} | "
+           f"ATR {atr(c15, ATR_LEN):.2f} | "
            f"session={in_session(datetime.now(timezone.utc))} | "
            f"dry_run={DRY_RUN}")
 
 
-def test_trade(candles):
+def test_trade(c15):
     assert "demo-api" in BASE, "test_trade is only allowed on the DEMO server"
-    a = atr(candles, ATR_LEN)
+    a = atr(c15, ATR_LEN)
     ref = api("POST", "/api/v1/positions",
               json=order_body("BUY", a))["dealReference"]
     time.sleep(2)
@@ -224,22 +257,22 @@ def test_trade(candles):
                "Check the DEMO account and close it by hand.")
         return
     time.sleep(2)
-    api("DELETE", f"/api/v1/positions/{pos_id}")
+    close_position(pos_id)
     notify(f"Test trade OK (demo): opened with SL+TP and closed {SIZE} {EPIC}.")
 
 
 def main():
     login()
-    candles = get_candles()
-    if len(candles) < EMA_LEN + 10:
+    c15 = get_candles(RES_ENTRY)
+    if len(c15) < EMA_SLOW + 20:
         print("Not enough candles.")
         return
 
     if MODE == "test_trade":
-        test_trade(candles)
+        test_trade(c15)
         return
     if MODE == "heartbeat":
-        heartbeat(candles)
+        heartbeat(c15)
         return
 
     now = datetime.now(timezone.utc)
@@ -249,27 +282,31 @@ def main():
         print("Outside session.")
         return
 
-    sig = signal(candles)
+    positions = open_positions()
+    if positions:                            # manage the open trade first
+        if not DRY_RUN:
+            manage_exits(positions)
+        else:
+            print("Position open (dry run: exits not managed).")
+        return
+
+    sig = entry_signal(c15)
     if not sig:
-        print("No signal.")
+        print("No entry.")
         return
-    if not candle_is_fresh(candles[-1]["t"]):
-        print("Signal is stale (run was late), skipping.")
+    if not candle_is_fresh(c15[-1]["t"], ENTRY_MIN):
+        print("Candle is not fresh, skipping.")
         return
-    spread = candles[-1]["spread"]
+    spread = c15[-1]["spread"]
     if spread > MAX_SPREAD:
         print(f"Spread too wide ({spread:.2f}), skipping.")
         return
 
-    price = candles[-1]["c"]
-    a = atr(candles, ATR_LEN)
+    a = atr(c15, ATR_LEN)
+    price = c15[-1]["c"]
     notify(f"Signal {sig} {EPIC} @ {price:.2f} | SL {SL_ATR * a:.2f} "
            f"TP {TP_ATR * a:.2f} | spread {spread:.2f} (dry_run={DRY_RUN})")
     if DRY_RUN:
-        return
-
-    if open_positions():
-        print("A position is already open, skipping.")
         return
     api("POST", "/api/v1/positions", json=order_body(sig, a))
     notify("Order placed (demo) with SL and TP.")
