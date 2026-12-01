@@ -2,12 +2,13 @@ name: gold-bot
 
 on:
   schedule:
-    - cron: "*/5 * * * *"   # signal check every 15 minutes (UTC)
-    - cron: "5 7 * * *"      # daily "alive" message at 07:05 UTC
+    - cron: "*/5 * * * *"      # signal check every 5 minutes (UTC)
+    - cron: "5 7 * * *"        # daily "alive" message at 07:05 UTC
+    - cron: "5 20 * * 1-5"     # daily report at 20:05 UTC (Mon-Fri)
   workflow_dispatch:
     inputs:
       mode:
-        description: "normal, heartbeat or test_trade"
+        description: "normal, heartbeat, test_trade, backtest, report or scan"
         default: "normal"
         type: choice
         options:
@@ -15,6 +16,11 @@ on:
           - heartbeat
           - test_trade
           - backtest
+          - report
+          - scan
+
+permissions:
+  contents: write              # lets the bot save trades_log.csv
 
 jobs:
   run:
@@ -28,10 +34,23 @@ jobs:
       - run: pip install requests
       - run: python gold_bot_once.py
         env:
-          DRY_RUN: "false"          # change to "false" to place DEMO orders
-          MODE: ${{ github.event.inputs.mode || (github.event.schedule == '5 7 * * *' && 'heartbeat' || 'normal') }}
+          DRY_RUN: "false"         # "true" = signals only, no DEMO orders
+          MODE: ${{ github.event.inputs.mode || (github.event.schedule == '5 7 * * *' && 'heartbeat') || (github.event.schedule == '5 20 * * 1-5' && 'report') || 'normal' }}
           CAP_API_KEY: ${{ secrets.CAP_API_KEY }}
           CAP_EMAIL: ${{ secrets.CAP_EMAIL }}
           CAP_PASSWORD: ${{ secrets.CAP_PASSWORD }}
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      - name: Save trade log
+        if: always()
+        run: |
+          if [ -n "$(git status --porcelain trades_log.csv)" ]; then
+            git config user.name "gold-bot"
+            git config user.email "gold-bot@users.noreply.github.com"
+            git add trades_log.csv
+            git commit -m "trade log"
+            for i in 1 2 3; do
+              git pull --rebase && git push && break
+              sleep 5
+            done
+          fi
