@@ -2,7 +2,6 @@ name: gold-bot
 
 on:
   schedule:
-    - cron: "*/5 * * * *"      # signal check every 5 minutes (UTC)
     - cron: "5 7 * * *"        # daily "alive" message at 07:05 UTC
     - cron: "5 20 * * 1-5"     # daily report at 20:05 UTC (Mon-Fri)
   workflow_dispatch:
