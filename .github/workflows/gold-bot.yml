@@ -2,12 +2,18 @@ name: gold-bot
 
 on:
   schedule:
-    - cron: "*/15 * * * *"   # every 15 minutes (UTC)
-  workflow_dispatch:          # manual run button
-
-concurrency:
-  group: gold-bot
-  cancel-in-progress: false
+    - cron: "*/15 * * * *"   # signal check every 15 minutes (UTC)
+    - cron: "5 7 * * *"      # daily "alive" message at 07:05 UTC
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "normal, heartbeat or test_trade"
+        default: "normal"
+        type: choice
+        options:
+          - normal
+          - heartbeat
+          - test_trade
 
 jobs:
   run:
@@ -15,16 +21,14 @@ jobs:
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
       - run: pip install requests
-
       - run: python gold_bot_once.py
         env:
           DRY_RUN: "true"          # change to "false" to place DEMO orders
+          MODE: ${{ github.event.inputs.mode || (github.event.schedule == '5 7 * * *' && 'heartbeat' || 'normal') }}
           CAP_API_KEY: ${{ secrets.CAP_API_KEY }}
           CAP_EMAIL: ${{ secrets.CAP_EMAIL }}
           CAP_PASSWORD: ${{ secrets.CAP_PASSWORD }}
