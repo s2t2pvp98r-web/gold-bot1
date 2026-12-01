@@ -6,7 +6,7 @@ ENTRY (checked right after each M15 candle closes):
   BUY  : close > EMA20 > EMA50, bullish candle, RSI(14) in 45..68
   SELL : close < EMA20 < EMA50, bearish candle, RSI(14) in 32..55
   + H1 trend filter (BUY only if H1 up, SELL only if H1 down)
-  + time filter 07:00-19:00 UTC Mon-Fri, fixed news window 13:15-13:45 UTC
+  + time filter 00:00-19:00 UTC Mon-Fri, fixed news window 13:15-13:45 UTC
   + NEWS FILTER: no entry within NEWS_BEFORE/AFTER minutes of a
     high-impact USD event (free economic calendar)
   + spread filter, one position at a time
@@ -45,7 +45,7 @@ SL_ATR, TP_ATR = 1.0, 1.5
 MAX_HOLD_MIN = int(os.getenv("MAX_HOLD_MIN", "30"))
 ENTRY_WINDOW_MIN = int(os.getenv("ENTRY_WINDOW_MIN", "10"))
 MAX_SPREAD = float(os.getenv("MAX_SPREAD", "1.0"))
-SESSION_START, SESSION_END = 7, 20
+SESSION_START, SESSION_END = 1, 20
 ENTRY_END_HOUR = 19
 NEWS_BLOCK = (13 * 60 + 15, 13 * 60 + 45)   # fixed fallback window (UTC)
 NEWS_BEFORE_MIN = int(os.getenv("NEWS_BEFORE_MIN", "30"))
