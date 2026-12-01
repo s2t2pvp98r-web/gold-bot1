@@ -1,11 +1,13 @@
 """
-Gold SMA-crossover bot, ONE-SHOT version for GitHub Actions (v2).
+Gold SMA-crossover bot, ONE-SHOT version for GitHub Actions (v4).
+
+Every order now carries BOTH a stop loss and a take profit, so Capital.com
+closes the position automatically in either case.
 
 MODE (env var):
   normal      check for a fresh crossover and act (default)
   heartbeat   send a status message to Telegram, no trading logic
   test_trade  open and immediately close one tiny DEMO position
-              (checks that the order connection works)
 
 Keys come from environment variables (GitHub Secrets), never from the code.
 Educational code, no profit guarantee. DEMO account only.
@@ -19,7 +21,8 @@ EPIC = "GOLD"                  # verify with GET /api/v1/markets?searchTerm=gold
 RESOLUTION = "MINUTE_15"
 FAST, SLOW = 20, 50
 SIZE = float(os.getenv("SIZE", "0.1"))
-STOP_LOSS_PCT = 0.5
+STOP_LOSS_PCT = float(os.getenv("STOP_LOSS_PCT", "0.5"))
+TAKE_PROFIT_PCT = float(os.getenv("TAKE_PROFIT_PCT", "1.0"))
 DRY_RUN = os.getenv("DRY_RUN", "true").lower() != "false"
 MODE = os.getenv("MODE", "normal")
 
@@ -94,8 +97,14 @@ def signal(closes):
     return None
 
 
-def stop_distance(price):
-    return round(price * STOP_LOSS_PCT / 100, 2)
+def order_body(direction, price):
+    return {
+        "epic": EPIC,
+        "direction": direction,
+        "size": SIZE,
+        "stopDistance": round(price * STOP_LOSS_PCT / 100, 2),
+        "profitDistance": round(price * TAKE_PROFIT_PCT / 100, 2),
+    }
 
 
 def heartbeat(closes):
@@ -103,29 +112,45 @@ def heartbeat(closes):
     trend = "up" if f > s else "down"
     notify(f"Bot alive | {EPIC} {closes[-1]:.2f} | "
            f"SMA{FAST} {f:.2f} / SMA{SLOW} {s:.2f} ({trend}) | "
-           f"dry_run={DRY_RUN}")
+           f"SL {STOP_LOSS_PCT}% TP {TAKE_PROFIT_PCT}% | dry_run={DRY_RUN}")
+
+
+def find_position_id(ref, conf):
+    """Find the id of the position we just opened, using the real list of
+    open positions (the confirm id is not always the position id)."""
+    ids = [d.get("dealId") for d in conf.get("affectedDeals", [])]
+    if conf.get("dealId"):
+        ids.append(conf["dealId"])
+    positions = api("GET", "/api/v1/positions").get("positions", [])
+    for p in positions:
+        if p["position"].get("dealId") in ids:
+            return p["position"]["dealId"]
+    for p in positions:
+        if p["position"].get("dealReference") == ref:
+            return p["position"]["dealId"]
+    return None
 
 
 def test_trade():
     """Open then close one tiny position on the DEMO account."""
     assert "demo-api" in BASE, "test_trade is only allowed on the DEMO server"
     price = get_closes()[-1]
-    ref = api("POST", "/api/v1/positions", json={
-        "epic": EPIC,
-        "direction": "BUY",
-        "size": SIZE,
-        "stopDistance": stop_distance(price),
-    })["dealReference"]
+    ref = api("POST", "/api/v1/positions",
+              json=order_body("BUY", price))["dealReference"]
     time.sleep(2)
     conf = api("GET", f"/api/v1/confirms/{ref}")
     if conf.get("dealStatus") != "ACCEPTED":
         notify(f"Test trade rejected: {conf.get('reason')}")
         return
-    deal_id = conf.get("dealId") or conf["affectedDeals"][0]["dealId"]
+    pos_id = find_position_id(ref, conf)
+    if not pos_id:
+        notify("Test trade opened but the position id was not found. "
+               "Check the DEMO account and close it by hand.")
+        return
     time.sleep(2)
-    api("DELETE", f"/api/v1/positions/{deal_id}")
-    notify(f"Test trade OK (demo): opened and closed {SIZE} {EPIC} "
-           f"@ about {price:.2f}")
+    api("DELETE", f"/api/v1/positions/{pos_id}")
+    notify(f"Test trade OK (demo): opened with SL+TP and closed "
+           f"{SIZE} {EPIC} @ about {price:.2f}")
 
 
 def main():
@@ -158,13 +183,9 @@ def main():
     for p in positions:
         api("DELETE", f"/api/v1/positions/{p['position']['dealId']}")
 
-    api("POST", "/api/v1/positions", json={
-        "epic": EPIC,
-        "direction": sig,
-        "size": SIZE,
-        "stopDistance": stop_distance(price),
-    })
-    notify("Order placed (demo).")
+    api("POST", "/api/v1/positions", json=order_body(sig, price))
+    notify(f"Order placed (demo) with SL {STOP_LOSS_PCT}% / "
+           f"TP {TAKE_PROFIT_PCT}%.")
 
 
 if __name__ == "__main__":
