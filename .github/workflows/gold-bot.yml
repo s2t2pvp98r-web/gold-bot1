@@ -28,7 +28,7 @@ jobs:
       - run: pip install requests
       - run: python gold_bot_once.py
         env:
-          DRY_RUN: "true"          # change to "false" to place DEMO orders
+          DRY_RUN: "false"          # change to "false" to place DEMO orders
           MODE: ${{ github.event.inputs.mode || (github.event.schedule == '5 7 * * *' && 'heartbeat' || 'normal') }}
           CAP_API_KEY: ${{ secrets.CAP_API_KEY }}
           CAP_EMAIL: ${{ secrets.CAP_EMAIL }}
