@@ -1,11 +1,18 @@
 """
-Gold SMA-crossover bot, ONE-SHOT version for GitHub Actions.
-Each run: log in, read candles, check for a fresh crossover, act, exit.
+Gold SMA-crossover bot, ONE-SHOT version for GitHub Actions (v2).
+
+MODE (env var):
+  normal      check for a fresh crossover and act (default)
+  heartbeat   send a status message to Telegram, no trading logic
+  test_trade  open and immediately close one tiny DEMO position
+              (checks that the order connection works)
+
 Keys come from environment variables (GitHub Secrets), never from the code.
 Educational code, no profit guarantee. DEMO account only.
 """
 import os
 import sys
+import time
 import requests
 
 EPIC = "GOLD"                  # verify with GET /api/v1/markets?searchTerm=gold
@@ -14,6 +21,7 @@ FAST, SLOW = 20, 50
 SIZE = float(os.getenv("SIZE", "0.1"))
 STOP_LOSS_PCT = 0.5
 DRY_RUN = os.getenv("DRY_RUN", "true").lower() != "false"
+MODE = os.getenv("MODE", "normal")
 
 BASE = "https://demo-api-capital.backend-capital.com"   # DEMO server
 PRICES_PATH = f"/api/v1/prices/{EPIC}"                  # check in the docs
@@ -86,9 +94,51 @@ def signal(closes):
     return None
 
 
+def stop_distance(price):
+    return round(price * STOP_LOSS_PCT / 100, 2)
+
+
+def heartbeat(closes):
+    f, s = sma(closes, FAST), sma(closes, SLOW)
+    trend = "up" if f > s else "down"
+    notify(f"Bot alive | {EPIC} {closes[-1]:.2f} | "
+           f"SMA{FAST} {f:.2f} / SMA{SLOW} {s:.2f} ({trend}) | "
+           f"dry_run={DRY_RUN}")
+
+
+def test_trade():
+    """Open then close one tiny position on the DEMO account."""
+    assert "demo-api" in BASE, "test_trade is only allowed on the DEMO server"
+    price = get_closes()[-1]
+    ref = api("POST", "/api/v1/positions", json={
+        "epic": EPIC,
+        "direction": "BUY",
+        "size": SIZE,
+        "stopDistance": stop_distance(price),
+    })["dealReference"]
+    time.sleep(2)
+    conf = api("GET", f"/api/v1/confirms/{ref}")
+    if conf.get("dealStatus") != "ACCEPTED":
+        notify(f"Test trade rejected: {conf.get('reason')}")
+        return
+    deal_id = conf.get("dealId") or conf["affectedDeals"][0]["dealId"]
+    time.sleep(2)
+    api("DELETE", f"/api/v1/positions/{deal_id}")
+    notify(f"Test trade OK (demo): opened and closed {SIZE} {EPIC} "
+           f"@ about {price:.2f}")
+
+
 def main():
     login()
+    if MODE == "test_trade":
+        test_trade()
+        return
+
     closes = get_closes()
+    if MODE == "heartbeat":
+        heartbeat(closes)
+        return
+
     sig = signal(closes)
     if not sig:
         print("No signal.")
@@ -112,7 +162,7 @@ def main():
         "epic": EPIC,
         "direction": sig,
         "size": SIZE,
-        "stopDistance": round(price * STOP_LOSS_PCT / 100, 2),
+        "stopDistance": stop_distance(price),
     })
     notify("Order placed (demo).")
 
