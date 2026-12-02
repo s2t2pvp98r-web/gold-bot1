@@ -1,4 +1,4 @@
-name: gold-bot2
+name: gold-bot1
 on:
   workflow_dispatch:
     inputs:
