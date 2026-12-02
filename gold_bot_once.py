@@ -1,668 +1,567 @@
+#!/usr/bin/env python3
+"""Day Trader Skill Bot - الذهب على Capital.com (10 مهارات في ملف واحد).
+الأوامر: python bot.py run | report | backtest | grid
 """
-Gold M15 day-trader bot, ONE-SHOT version for GitHub Actions (v8).
-Run every 5 min.
-
-ENTRY (checked right after each M15 candle closes):
-  BUY  : close > EMA20 > EMA50, bullish candle, RSI(14) in 45..68
-  SELL : close < EMA20 < EMA50, bearish candle, RSI(14) in 32..55
-  + H1 trend filter (BUY only if H1 up, SELL only if H1 down)
-  + time filter 07:00-19:00 UTC Mon-Fri, fixed news window 13:15-13:45 UTC
-  + NEWS FILTER: no entry within NEWS_BEFORE/AFTER minutes of a
-    high-impact USD event (free economic calendar)
-  + spread filter, one position at a time
-RISK: size from RISK_PCT % of balance and ATR stop; daily loss limit.
-EXIT: M5 RSI peak, time limit, ATR stop/take profit, flat after 20:00 UTC.
-EXTRAS:
-  - trades_log.csv : OPEN / CLOSE / SCAN_ALERT / DAY_SUMMARY events
-    (the workflow commits it to the repo)
-  - MODE=report    : daily report of today's closed trades (20:05 UTC)
-  - SCANNER        : watches SCAN_EPICS, sends ALERTS only (never trades)
-  - MODE=scan      : market snapshot of GOLD + scanned instruments
-MODE (env var): normal | heartbeat | test_trade | backtest | report | scan
-Keys come from GitHub Secrets. DEMO server only.
-Educational code, no profit guarantee.
-"""
-import csv
-import os
-import re
-import sys
-import time
-from datetime import datetime, timezone, timedelta
+import os, re, sys, math, itertools, datetime as dt
 import requests
 
-EPIC = "GOLD"
-SCAN_EPICS = [s.strip() for s in os.getenv(
-    "SCAN_EPICS", "SILVER,OIL_CRUDE,EURUSD,US500,BTCUSD").split(",")
-    if s.strip() and s.strip() != EPIC]
-RES_ENTRY, ENTRY_MIN = "MINUTE_15", 15
-RES_EXIT = "MINUTE_5"
-RES_TREND = "HOUR"
-EMA_FAST, EMA_SLOW, RSI_LEN, ATR_LEN = 20, 50, 14, 14
-BUY_RSI = (45, 68)
-SELL_RSI = (32, 55)
-PEAK_RSI_HIGH, PEAK_RSI_LOW = 70, 30
-SL_ATR, TP_ATR = 1.0, 1.5
-MAX_HOLD_MIN = int(os.getenv("MAX_HOLD_MIN", "30"))
-ENTRY_WINDOW_MIN = int(os.getenv("ENTRY_WINDOW_MIN", "10"))
-MAX_SPREAD = float(os.getenv("MAX_SPREAD", "1.0"))
-SESSION_START, SESSION_END = 7, 20
-ENTRY_END_HOUR = 19
-NEWS_BLOCK = (13 * 60 + 15, 13 * 60 + 45)   # fixed fallback window (UTC)
-NEWS_BEFORE_MIN = int(os.getenv("NEWS_BEFORE_MIN", "30"))
-NEWS_AFTER_MIN = int(os.getenv("NEWS_AFTER_MIN", "30"))
-CAL_URL = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
-SIZE = float(os.getenv("SIZE", "0.1"))
-RISK_PCT = float(os.getenv("RISK_PCT", "0.5"))
-MAX_SIZE = float(os.getenv("MAX_SIZE", "1.0"))
-MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "2.0"))
-DRY_RUN = os.getenv("DRY_RUN", "true").lower() != "false"
-MODE = os.getenv("MODE", "normal")
-LOG_FILE = "trades_log.csv"
 
-BASE = "https://demo-api-capital.backend-capital.com"   # DEMO server
-
-API_KEY = os.environ["CAP_API_KEY"]
-EMAIL = os.environ["CAP_EMAIL"]
-PASSWORD = os.environ["CAP_PASSWORD"]
-
-session_headers = {}
+def _e(k, d):
+    v = os.getenv(k)
+    return d if v in (None, "") else v
 
 
-def notify(msg):
-    print(msg, flush=True)
-    tg_token, chat = os.getenv("TG_TOKEN"), os.getenv("TG_CHAT_ID")
-    if tg_token and chat:
-        try:
-            requests.post(
-                f"https://api.telegram.org/bot{tg_token}/sendMessage",
-                data={"chat_id": chat, "text": msg},
-                timeout=10,
-            )
-        except requests.RequestException:
-            pass
+DRY_RUN = str(_e("DRY_RUN", "true")).lower() == "true"
+P = dict(
+    EPIC=_e("EPIC", "GOLD"),
+    ST_PERIOD=int(_e("ST_PERIOD", 10)), ST_MULT=float(_e("ST_MULT", 3.0)),
+    SL_ATR=float(_e("SL_ATR", 1.5)), TP_R=float(_e("TP_R", 2.0)),
+    H1_FILTER=str(_e("H1_FILTER", "true")).lower() == "true",
+    MIN_SCORE=int(_e("MIN_SCORE", 60)),
+    RISK_PCT=float(_e("RISK_PCT", 1.0)), DAILY_LOSS_PCT=float(_e("DAILY_LOSS_PCT", 3.0)),
+    MAX_TRADES=int(_e("MAX_TRADES", 4)), MIN_BALANCE=float(_e("MIN_BALANCE", 0)),
+    MAX_SIZE=float(_e("MAX_SIZE", 5)),
+    SESSION_START=int(_e("SESSION_START", 1)), SESSION_END=int(_e("SESSION_END", 20)),  # UTC
+    NEWS_BUFFER=int(_e("NEWS_BUFFER", 30)), RUN_WINDOW=int(_e("RUN_WINDOW", 7)),
+    REPORT_HOUR=int(_e("REPORT_HOUR", 20)), SPREAD=float(_e("SPREAD", 0.5)),
+    ALERTS=str(_e("ALERTS", "")), EARNINGS_TICKERS=str(_e("EARNINGS_TICKERS", "NEM,AEM,FNV,WPM")),
+)
 
 
-def login():
-    r = requests.post(
-        f"{BASE}/api/v1/session",
-        headers={"X-CAP-API-KEY": API_KEY},
-        json={"identifier": EMAIL, "password": PASSWORD,
-              "encryptedPassword": False},
-        timeout=15,
-    )
-    r.raise_for_status()
-    session_headers.update({
-        "X-CAP-API-KEY": API_KEY,
-        "CST": r.headers["CST"],
-        "X-SECURITY-TOKEN": r.headers["X-SECURITY-TOKEN"],
-    })
+def utcnow():
+    return dt.datetime.now(dt.timezone.utc).replace(tzinfo=None)
 
 
-def api(method, path, **kw):
-    r = requests.request(method, BASE + path, headers=session_headers,
-                         timeout=15, **kw)
-    r.raise_for_status()
-    return r.json()
-
-
-# ---------------- trade log (CSV committed by the workflow) ----------------
-def log_row(event, direction="", price="", size="", detail=""):
+# ---------------------------------------------------------------- تيليجرام
+def tg(msg):
+    print(msg)
+    t, c = os.getenv("TELEGRAM_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
+    if not (t and c):
+        return
     try:
-        new = not os.path.exists(LOG_FILE)
-        with open(LOG_FILE, "a", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            if new:
-                w.writerow(["time_utc", "event", "direction", "price",
-                            "size", "detail"])
-            w.writerow([datetime.now(timezone.utc).strftime(
-                "%Y-%m-%d %H:%M:%S"), event, direction, price, size, detail])
-    except OSError as e:
-        print(f"Log write failed: {e}")
+        requests.post(f"https://api.telegram.org/bot{t}/sendMessage",
+                      json={"chat_id": c, "text": msg}, timeout=15)
+    except Exception as ex:
+        print("telegram error:", ex)
 
 
-def already_logged(key):
-    try:
-        with open(LOG_FILE, encoding="utf-8") as f:
-            return key in f.read()
-    except OSError:
-        return False
+# ---------------------------------------------------------------- Capital.com
+class Capital:
+    def __init__(self):
+        demo = str(_e("CAPITAL_ENV", "demo")) == "demo"
+        host = "demo-api-capital.backend-capital.com" if demo else "api-capital.backend-capital.com"
+        self.base = f"https://{host}/api/v1"
+        self.h = {"X-CAP-API-KEY": os.environ["CAPITAL_API_KEY"], "Content-Type": "application/json"}
+        ident = os.getenv("CAPITAL_EMAIL") or os.environ["CAPITAL_IDENTIFIER"]
+        r = requests.post(self.base + "/session", headers=self.h, timeout=20,
+                          json={"identifier": ident, "password": os.environ["CAPITAL_PASSWORD"],
+                                "encryptedPassword": False})
+        r.raise_for_status()
+        self.h["CST"] = r.headers["CST"]
+        self.h["X-SECURITY-TOKEN"] = r.headers["X-SECURITY-TOKEN"]
+
+    def req(self, method, path, **kw):
+        r = requests.request(method, self.base + path, headers=self.h, timeout=20, **kw)
+        if r.status_code >= 400:
+            raise RuntimeError(f"{method} {path} -> {r.status_code} {r.text[:200]}")
+        return r.json() if r.text else {}
 
 
-# ---------------- market data & indicators ----------------
-def parse_t(t):
-    return datetime.fromisoformat(t[:19]).replace(tzinfo=timezone.utc)
-
-
-def get_candles(resolution, count=150, epic=None):
-    data = api("GET", f"/api/v1/prices/{epic or EPIC}",
-               params={"resolution": resolution, "max": count})
+def parse_candles(js):
     out = []
-    for c in data["prices"][:-1]:            # drop the still-open candle
-        def mid(k, c=c):
-            return (c[k]["bid"] + c[k]["ask"]) / 2
-        out.append({
-            "t": c.get("snapshotTimeUTC") or c.get("snapshotTime"),
-            "o": mid("openPrice"),
-            "c": mid("closePrice"),
-            "h": mid("highPrice"),
-            "l": mid("lowPrice"),
-            "spread": c["closePrice"]["ask"] - c["closePrice"]["bid"],
-        })
-    return out
-
-
-def ema(values, n):
-    k = 2 / (n + 1)
-    e = sum(values[:n]) / n
-    for v in values[n:]:
-        e = v * k + e * (1 - k)
-    return e
-
-
-def rsi_last(closes, n):
-    gains, losses = [], []
-    for i in range(1, len(closes)):
-        d = closes[i] - closes[i - 1]
-        gains.append(max(d, 0))
-        losses.append(max(-d, 0))
-    ag, al = sum(gains[:n]) / n, sum(losses[:n]) / n
-    for i in range(n, len(gains)):
-        ag = (ag * (n - 1) + gains[i]) / n
-        al = (al * (n - 1) + losses[i]) / n
-    return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
-
-
-def atr(candles, n):
-    trs = []
-    for i in range(1, len(candles)):
-        h, l, pc = candles[i]["h"], candles[i]["l"], candles[i - 1]["c"]
-        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
-    return sum(trs[-n:]) / n
-
-
-def entry_signal(c15):
-    closes = [x["c"] for x in c15]
-    last = c15[-1]
-    e20, e50 = ema(closes, EMA_FAST), ema(closes, EMA_SLOW)
-    r = rsi_last(closes, RSI_LEN)
-    bullish = last["c"] > last["o"]
-    if last["c"] > e20 > e50 and bullish and BUY_RSI[0] <= r <= BUY_RSI[1]:
-        return "BUY"
-    if last["c"] < e20 < e50 and (not bullish) \
-            and SELL_RSI[0] <= r <= SELL_RSI[1]:
-        return "SELL"
-    return None
-
-
-def m15_state(closes):
-    e20, e50 = ema(closes, EMA_FAST), ema(closes, EMA_SLOW)
-    return "up" if closes[-1] > e20 > e50 else \
-        "down" if closes[-1] < e20 < e50 else "mixed"
-
-
-def h1_trend(c1h):
-    closes = [x["c"] for x in c1h]
-    e20, e50 = ema(closes, EMA_FAST), ema(closes, EMA_SLOW)
-    if e20 > e50 and closes[-1] > e50:
-        return "UP"
-    if e20 < e50 and closes[-1] < e50:
-        return "DOWN"
-    return "FLAT"
-
-
-def trend_ok(sig, trend):
-    return (sig == "BUY" and trend == "UP") or \
-           (sig == "SELL" and trend == "DOWN")
-
-
-def candle_is_fresh(t, minutes):
-    try:
-        closed = parse_t(t) + timedelta(minutes=minutes)
-    except Exception:
-        return True
-    return datetime.now(timezone.utc) - closed <= \
-        timedelta(minutes=ENTRY_WINDOW_MIN)
-
-
-# ---------------- time filters ----------------
-def in_session(now):
-    return now.weekday() < 5 and SESSION_START <= now.hour < SESSION_END
-
-
-def can_enter_time(now):
-    if now.weekday() >= 5 or not (SESSION_START <= now.hour < ENTRY_END_HOUR):
-        return False
-    m = now.hour * 60 + now.minute
-    return not (NEWS_BLOCK[0] <= m < NEWS_BLOCK[1])
-
-
-# ---------------- economic calendar / news filter ----------------
-def fetch_calendar():
-    """High-impact USD events of this week, as (utc_time, title, fc, prev)."""
-    r = requests.get(CAL_URL, timeout=10,
-                     headers={"User-Agent": "Mozilla/5.0"})
-    r.raise_for_status()
-    events = []
-    for e in r.json():
-        if e.get("country") != "USD" or e.get("impact") != "High":
-            continue
+    for p in js.get("prices", []):
         try:
-            t = datetime.fromisoformat(e["date"]).astimezone(timezone.utc)
+            m = lambda k: (p[k]["bid"] + p[k]["ask"]) / 2
+            out.append(dict(t=dt.datetime.fromisoformat(p["snapshotTimeUTC"]),
+                            o=m("openPrice"), h=m("highPrice"), l=m("lowPrice"), c=m("closePrice")))
         except Exception:
             continue
-        events.append((t, e.get("title", "?"), e.get("forecast", ""),
-                       e.get("previous", "")))
-    return sorted(events)
-
-
-def news_block(now):
-    """'' = clear, text = blocked by that event, None = calendar unavailable."""
-    try:
-        events = fetch_calendar()
-    except Exception as e:
-        print(f"Calendar unavailable: {e}")
-        return None
-    for t, title, _, _ in events:
-        if t - timedelta(minutes=NEWS_BEFORE_MIN) <= now \
-                <= t + timedelta(minutes=NEWS_AFTER_MIN):
-            return f"{title} at {t:%H:%M} UTC"
-    return ""
-
-
-def todays_events_text(now):
-    try:
-        events = [e for e in fetch_calendar() if e[0].date() == now.date()]
-    except Exception:
-        return "Calendar: unavailable"
-    if not events:
-        return "Calendar: no high-impact USD data today"
-    lines = [f"{t:%H:%M} {title} (f {fc or '-'} / p {pv or '-'})"
-             for t, title, fc, pv in events]
-    return "High-impact USD today (UTC):\n" + "\n".join(lines)
-
-
-# ---------------- account & risk ----------------
-def get_balance():
-    try:
-        accs = api("GET", "/api/v1/accounts")["accounts"]
-        acc = next((a for a in accs if a.get("preferred")), accs[0])
-        return float(acc["balance"]["balance"])
-    except Exception as e:
-        print(f"Balance unavailable: {e}")
-        return None
-
-
-def today_trades():
-    """Closed trades of today (UTC) as [(time, name, pnl)] or None."""
-    now = datetime.now(timezone.utc)
-    try:
-        data = api("GET", "/api/v1/history/transactions", params={
-            "from": now.strftime("%Y-%m-%dT00:00:00"),
-            "to": now.strftime("%Y-%m-%dT%H:%M:%S"),
-            "type": "TRADE",
-        })
-    except Exception as e:
-        print(f"Trade history unavailable: {e}")
-        return None
-    out = []
-    for t in data.get("transactions", []):
-        raw = t.get("profitAndLoss") or t.get("size") or "0"
-        try:
-            pnl = float(re.sub(r"[^0-9.\-]", "", str(raw)))
-        except ValueError:
-            continue
-        when = str(t.get("dateUtc") or t.get("date") or "")[11:16]
-        out.append((when, t.get("instrumentName", "?"), pnl))
     return out
 
 
-def today_pnl():
-    trades = today_trades()
-    return None if trades is None else sum(p for _, _, p in trades)
+def fetch_candles(cap, n=400, to=None, res="MINUTE_15"):
+    q = f"/prices/{P['EPIC']}?resolution={res}&max={n}"
+    if to:
+        q += "&to=" + to.strftime("%Y-%m-%dT%H:%M:%S")
+    return parse_candles(cap.req("GET", q))
 
 
-def calc_size(atr_value, balance):
-    if not balance:
-        return SIZE
-    risk_money = balance * RISK_PCT / 100
-    stop = SL_ATR * atr_value
-    if stop <= 0:
-        return SIZE
-    return max(0.01, min(MAX_SIZE, round(risk_money / stop, 2)))
+def fetch_history(cap, pages):
+    allc, to = {}, None
+    for _ in range(pages):
+        ch = fetch_candles(cap, 1000, to)
+        if not ch:
+            break
+        for x in ch:
+            allc[x["t"]] = x
+        to = min(x["t"] for x in ch) - dt.timedelta(seconds=1)
+    return [allc[k] for k in sorted(allc)]
 
 
-# ---------------- orders ----------------
-def order_body(direction, atr_value, size=None):
-    return {
-        "epic": EPIC,
-        "direction": direction,
-        "size": size if size else SIZE,
-        "stopDistance": round(SL_ATR * atr_value, 2),
-        "profitDistance": round(TP_ATR * atr_value, 2),
-    }
+def closed_only(c, now):
+    return c[:-1] if c and c[-1]["t"] + dt.timedelta(minutes=15) > now else c
 
 
-def open_positions():
-    return [p for p in api("GET", "/api/v1/positions").get("positions", [])
-            if p["market"]["epic"] == EPIC]
+# ---------------------------------------------------------------- مؤشرات
+def ema(v, n):
+    out, k = [None] * len(v), 2 / (n + 1)
+    if len(v) < n:
+        return out
+    e = sum(v[:n]) / n
+    out[n - 1] = e
+    for i in range(n, len(v)):
+        e = v[i] * k + e * (1 - k)
+        out[i] = e
+    return out
 
 
-def close_position(deal_id):
-    api("DELETE", f"/api/v1/positions/{deal_id}")
+def rsi(cl, n=14):
+    out = [None] * len(cl)
+    if len(cl) <= n:
+        return out
+    g = l = 0.0
+    for i in range(1, n + 1):
+        d = cl[i] - cl[i - 1]
+        g += max(d, 0); l += max(-d, 0)
+    g /= n; l /= n
+    out[n] = 100 if l == 0 else 100 - 100 / (1 + g / l)
+    for i in range(n + 1, len(cl)):
+        d = cl[i] - cl[i - 1]
+        g = (g * (n - 1) + max(d, 0)) / n
+        l = (l * (n - 1) + max(-d, 0)) / n
+        out[i] = 100 if l == 0 else 100 - 100 / (1 + g / l)
+    return out
 
 
-def held_minutes(pos):
-    try:
-        created = datetime.fromisoformat(pos["createdDateUTC"][:19]) \
-            .replace(tzinfo=timezone.utc)
-        return (datetime.now(timezone.utc) - created).total_seconds() / 60
-    except Exception:
-        return 0
+def atr_series(c, n):
+    out = [None] * len(c)
+    if len(c) <= n:
+        return out
+    tr = [c[0]["h"] - c[0]["l"]] + [
+        max(c[i]["h"] - c[i]["l"], abs(c[i]["h"] - c[i - 1]["c"]), abs(c[i]["l"] - c[i - 1]["c"]))
+        for i in range(1, len(c))]
+    a = sum(tr[1:n + 1]) / n
+    out[n] = a
+    for i in range(n + 1, len(c)):
+        a = (a * (n - 1) + tr[i]) / n
+        out[i] = a
+    return out
 
 
-def manage_exits(positions):
-    c5 = get_candles(RES_EXIT)
-    r5 = rsi_last([x["c"] for x in c5], RSI_LEN)
-    for p in positions:
-        pos = p["position"]
-        d = pos["direction"]
-        reason = None
-        if d == "BUY" and r5 >= PEAK_RSI_HIGH:
-            reason = f"peak reached (M5 RSI {r5:.0f})"
-        elif d == "SELL" and r5 <= PEAK_RSI_LOW:
-            reason = f"peak reached (M5 RSI {r5:.0f})"
-        elif held_minutes(pos) >= MAX_HOLD_MIN:
-            reason = f"time limit ({MAX_HOLD_MIN} min)"
-        if reason:
-            close_position(pos["dealId"])
-            notify(f"Closed {d} {EPIC}: {reason} | P/L {pos.get('upl')}")
-            log_row("CLOSE", d, "", pos.get("size", ""),
-                    f"{reason} | upl {pos.get('upl')}")
-
-
-def close_all():
-    n = 0
-    for p in open_positions():
-        pos = p["position"]
-        close_position(pos["dealId"])
-        log_row("CLOSE", pos.get("direction", ""), "", pos.get("size", ""),
-                f"end of session | upl {pos.get('upl')}")
-        n += 1
-    if n:
-        notify(f"Closed {n} position(s) (end of session).")
-
-
-def find_position_id(ref, conf):
-    ids = [d.get("dealId") for d in conf.get("affectedDeals", [])]
-    if conf.get("dealId"):
-        ids.append(conf["dealId"])
-    positions = open_positions()
-    for p in positions:
-        if p["position"].get("dealId") in ids:
-            return p["position"]["dealId"]
-    for p in positions:
-        if p["position"].get("dealReference") == ref:
-            return p["position"]["dealId"]
-    return None
-
-
-# ---------------- scanner (alerts only, never trades) ----------------
-def scan_market(snapshot=False):
-    now = datetime.now(timezone.utc)
-    lines = []
-    for ep in ([EPIC] if snapshot else []) + SCAN_EPICS:
-        try:
-            c15 = get_candles(RES_ENTRY, 150, ep)
-            c1h = get_candles(RES_TREND, 150, ep)
-            closes = [x["c"] for x in c15]
-            price = closes[-1]
-            trend = h1_trend(c1h)
-            r = rsi_last(closes, RSI_LEN)
-            a = atr(c15, ATR_LEN)
-            if snapshot:
-                lines.append(f"{ep}: {price:.2f} | M15 {m15_state(closes)} | "
-                             f"H1 {trend} | RSI {r:.0f} | "
-                             f"ATR {100 * a / price:.2f}%")
-                continue
-            sig = entry_signal(c15)
-            if not (sig and trend_ok(sig, trend)):
-                continue
-            closed = parse_t(c15[-1]["t"]) + timedelta(minutes=ENTRY_MIN)
-            if now - closed > timedelta(minutes=ENTRY_WINDOW_MIN):
-                continue
-            key = f"{ep}|{c15[-1]['t']}"
-            if already_logged(key):
-                continue
-            notify(f"Scanner: {ep} {sig} @ {price:.2f} | H1 {trend} | "
-                   f"RSI {r:.0f} | ATR {a:.2f} (alert only, not traded)")
-            log_row("SCAN_ALERT", sig, f"{price:.2f}", "", key)
-        except Exception as e:
-            print(f"Scan {ep} skipped: {e}")
-    if snapshot:
-        notify("Market snapshot (UTC "
-               f"{now:%H:%M}):\n" + ("\n".join(lines) or "no data"))
-
-
-# ---------------- reports & modes ----------------
-def daily_report():
-    now = datetime.now(timezone.utc)
-    trades = today_trades()
-    bal = get_balance()
-    if trades is None:
-        notify("Daily report: trade history unavailable.")
-        return
-    wins = [p for _, _, p in trades if p > 0]
-    total = sum(p for _, _, p in trades)
-    if trades:
-        rate = 100 * len(wins) / len(trades)
-        body = "\n".join(f"{w} {n} {p:+.2f}" for w, n, p in trades[:15])
-        head = (f"Trades: {len(trades)} | Wins: {len(wins)} "
-                f"({rate:.0f}%) | Net: {total:+.2f}")
-    else:
-        body, head = "", "No closed trades today."
-    notify(f"Daily report {now:%Y-%m-%d}\n{head}\nBalance: {bal}\n{body}"
-           .strip())
-    log_row("DAY_SUMMARY", "", "", "",
-            f"trades {len(trades)} | net {total:+.2f} | balance {bal}")
-
-
-def heartbeat(c15):
-    closes = [x["c"] for x in c15]
-    now = datetime.now(timezone.utc)
-    try:
-        h1 = h1_trend(get_candles(RES_TREND))
-    except Exception:
-        h1 = "?"
-    bal, pnl = get_balance(), today_pnl()
-    notify(f"Bot alive | {EPIC} {closes[-1]:.2f} | M15 {m15_state(closes)} | "
-           f"H1 {h1} | RSI {rsi_last(closes, RSI_LEN):.0f} | "
-           f"ATR {atr(c15, ATR_LEN):.2f} | balance {bal} | "
-           f"today P/L {pnl} | can_enter={can_enter_time(now)} | "
-           f"dry_run={DRY_RUN}\n{todays_events_text(now)}")
-
-
-def test_trade(c15):
-    assert "demo-api" in BASE, "test_trade is only allowed on the DEMO server"
-    a = atr(c15, ATR_LEN)
-    ref = api("POST", "/api/v1/positions",
-              json=order_body("BUY", a))["dealReference"]
-    time.sleep(2)
-    conf = api("GET", f"/api/v1/confirms/{ref}")
-    if conf.get("dealStatus") != "ACCEPTED":
-        notify(f"Test trade rejected: {conf.get('reason')}")
-        return
-    pos_id = find_position_id(ref, conf)
-    if not pos_id:
-        notify("Test trade opened but the position id was not found. "
-               "Check the DEMO account and close it by hand.")
-        return
-    time.sleep(2)
-    close_position(pos_id)
-    notify(f"Test trade OK (demo): opened with SL+TP and closed {SIZE} {EPIC}.")
-
-
-def backtest():
-    """Replay the strategy on the last ~1000 M15 candles (approximate)."""
-    c15 = get_candles(RES_ENTRY, 1000)
-    c1h = get_candles(RES_TREND, 1000)
-    trend_at = {}
-    for i in range(EMA_SLOW + 5, len(c1h)):
-        trend_at[parse_t(c1h[i]["t"])] = h1_trend(c1h[max(0, i - 149):i + 1])
-
-    hold_c = max(1, MAX_HOLD_MIN // ENTRY_MIN)
-    results, i = [], EMA_SLOW + 20
-    while i < len(c15) - 1:
-        close_t = parse_t(c15[i]["t"]) + timedelta(minutes=ENTRY_MIN)
-        w = c15[max(0, i - 148):i + 1]
-        sig = entry_signal(w) if can_enter_time(close_t) else None
-        if sig:
-            boundary = close_t.replace(minute=0, second=0, microsecond=0)
-            tr = trend_at.get(boundary - timedelta(hours=1))
-            if not (tr and trend_ok(sig, tr)):
-                sig = None
-        if not sig:
-            i += 1
+def supertrend(c, a, mult):
+    """سوبر ترند بمضاعف متكيف مع التقلب (الوعي الذاتي بالسوق)."""
+    n = len(c)
+    dirs, fub, flb = [0] * n, [0.0] * n, [0.0] * n
+    for i in range(n):
+        if a[i] is None:
             continue
-        a = atr(w, ATR_LEN)
-        entry, sl, tp = c15[i]["c"], SL_ATR * a, TP_ATR * a
-        d = 1 if sig == "BUY" else -1
-        pnl, end = None, min(i + hold_c, len(c15) - 1)
-        for j in range(i + 1, end + 1):
-            cj = c15[j]
-            hit_sl = cj["l"] <= entry - sl if d == 1 else cj["h"] >= entry + sl
-            hit_tp = cj["h"] >= entry + tp if d == 1 else cj["l"] <= entry - tp
-            if hit_sl:
-                pnl, end = -sl, j
-                break
-            if hit_tp:
-                pnl, end = tp, j
-                break
-        if pnl is None:
-            pnl = d * (c15[end]["c"] - entry)
-        pnl -= c15[i]["spread"]
-        results.append(pnl / sl)
-        i = end + 1
-
-    if not results:
-        notify("Backtest: no trades in the period.")
-        return
-    wins = [r for r in results if r > 0]
-    gross_loss = abs(sum(r for r in results if r < 0))
-    streak = worst = 0
-    for r in results:
-        streak = streak + 1 if r <= 0 else 0
-        worst = max(worst, streak)
-    pf = (sum(wins) / gross_loss) if gross_loss else float("inf")
-    notify(f"Backtest {EPIC} M15 ({c15[0]['t'][:10]} -> {c15[-1]['t'][:10]})\n"
-           f"Trades: {len(results)} | Win rate: {100 * len(wins) / len(results):.0f}%\n"
-           f"Total: {sum(results):+.1f}R | Avg: {sum(results) / len(results):+.2f}R\n"
-           f"Profit factor: {pf:.2f} | Max losing streak: {worst}\n"
-           f"(approximate: M15 candles only, spread included)")
-
-
-def main():
-    login()
-    if MODE == "backtest":
-        backtest()
-        return
-    if MODE == "report":
-        daily_report()
-        return
-    if MODE == "scan":
-        scan_market(snapshot=True)
-        return
-
-    c15 = get_candles(RES_ENTRY)
-    if len(c15) < EMA_SLOW + 20:
-        print("Not enough candles.")
-        return
-
-    if MODE == "test_trade":
-        test_trade(c15)
-        return
-    if MODE == "heartbeat":
-        heartbeat(c15)
-        return
-
-    now = datetime.now(timezone.utc)
-    if not in_session(now):
-        if not DRY_RUN:
-            close_all()                      # stay flat outside the session
-        print("Outside session.")
-        return
-
-    scan_market()                            # alerts only, never trades
-
-    positions = open_positions()
-    if positions:
-        if not DRY_RUN:
-            manage_exits(positions)
+        window = [x for x in a[max(0, i - 49):i + 1] if x is not None]
+        ratio = min(max(a[i] / (sum(window) / len(window)), 0.8), 1.3)
+        m = mult * ratio
+        hl2 = (c[i]["h"] + c[i]["l"]) / 2
+        ub, lb = hl2 + m * a[i], hl2 - m * a[i]
+        if i == 0 or a[i - 1] is None or dirs[i - 1] == 0:
+            fub[i], flb[i], dirs[i] = ub, lb, 1
+            continue
+        fub[i] = ub if (ub < fub[i - 1] or c[i - 1]["c"] > fub[i - 1]) else fub[i - 1]
+        flb[i] = lb if (lb > flb[i - 1] or c[i - 1]["c"] < flb[i - 1]) else flb[i - 1]
+        if dirs[i - 1] == 1:
+            dirs[i] = -1 if c[i]["c"] < flb[i] else 1
         else:
-            print("Position open (dry run: exits not managed).")
-        return
+            dirs[i] = 1 if c[i]["c"] > fub[i] else -1
+    return dirs
 
-    if not can_enter_time(now):
-        print("No entries now (late session or news window).")
-        return
 
-    sig = entry_signal(c15)
-    if not sig:
-        print("No entry.")
-        return
-    if not candle_is_fresh(c15[-1]["t"], ENTRY_MIN):
-        print("Candle is not fresh, skipping.")
-        return
+def to_h1(c):
+    out = {}
+    for x in c:
+        k = x["t"].replace(minute=0, second=0, microsecond=0)
+        if k not in out:
+            out[k] = dict(t=k, h=x["h"], l=x["l"], c=x["c"])
+        else:
+            b = out[k]
+            b["h"] = max(b["h"], x["h"]); b["l"] = min(b["l"], x["l"]); b["c"] = x["c"]
+    return [out[k] for k in sorted(out)]
 
-    trend = h1_trend(get_candles(RES_TREND))
-    if not trend_ok(sig, trend):
-        print(f"Signal {sig} rejected: H1 trend is {trend}.")
-        return
 
-    spread = c15[-1]["spread"]
-    if spread > MAX_SPREAD:
-        print(f"Spread too wide ({spread:.2f}), skipping.")
-        return
+def build(c):
+    a14 = atr_series(c, 14)
+    a_st = atr_series(c, P["ST_PERIOD"])
+    h1 = to_h1(c)
+    he = ema([x["c"] for x in h1], 50)
+    ht = [(x["t"], 0 if e is None else (1 if x["c"] > e else -1)) for x, e in zip(h1, he)]
+    trend, j = [0] * len(c), -1
+    for i in range(len(c)):
+        H = c[i]["t"].replace(minute=0, second=0, microsecond=0)
+        while j + 1 < len(ht) and ht[j + 1][0] < H:
+            j += 1
+        trend[i] = ht[j][1] if j >= 0 else 0
+    return dict(atr=a14, rsi=rsi([x["c"] for x in c]), dir=supertrend(c, a_st, P["ST_MULT"]), trend=trend)
 
-    balance, pnl = get_balance(), today_pnl()
-    if balance and pnl is not None and \
-            pnl <= -balance * MAX_DAILY_LOSS_PCT / 100:
-        notify(f"Daily loss limit reached ({pnl:.2f}). No new trades today.")
-        return
 
-    blocked = news_block(now)
-    if blocked:
-        notify(f"Signal {sig} {EPIC} skipped: news {blocked}.")
-        return
-    if blocked is None:
-        print("News calendar unavailable: using the fixed window only.")
-
-    a = atr(c15, ATR_LEN)
-    size = calc_size(a, balance)
-    price = c15[-1]["c"]
-    notify(f"Signal {sig} {EPIC} @ {price:.2f} | H1 {trend} | size {size} | "
-           f"SL {SL_ATR * a:.2f} TP {TP_ATR * a:.2f} | "
-           f"spread {spread:.2f} (dry_run={DRY_RUN})")
-    detail = f"SL {SL_ATR * a:.2f} TP {TP_ATR * a:.2f} H1 {trend}"
-    if DRY_RUN:
-        log_row("SIGNAL_DRY", sig, f"{price:.2f}", size, detail)
-        return
-    res = api("POST", "/api/v1/positions", json=order_body(sig, a, size))
-    ref = res.get("dealReference")
-    time.sleep(2)
-    conf = api("GET", f"/api/v1/confirms/{ref}") if ref else {}
-    status = conf.get("dealStatus", "?")
-    if status == "ACCEPTED":
-        notify("Order placed (demo) with SL and TP.")
-        log_row("OPEN", sig, f"{price:.2f}", size, detail)
+# ---------------------------------------------------------------- 1) chart scanner
+def chart_scanner(ind, c, i):
+    d = ind["dir"]
+    if i < 1 or d[i] == 0 or d[i - 1] == 0 or d[i] == d[i - 1]:
+        return None
+    side, atr, r = d[i], ind["atr"][i], ind["rsi"][i]
+    if atr is None or r is None:
+        return None
+    score, why = 50, ["انعكاس السوبر ترند"]
+    if ind["trend"][i] == side:
+        score += 20; why.append("اتجاه H1 متوافق")
+    elif P["H1_FILTER"]:
+        return None
     else:
-        notify(f"Order NOT accepted: {status} {conf.get('reason', '')}")
-        log_row("REJECTED", sig, f"{price:.2f}", size,
-                f"{status} {conf.get('reason', '')}")
+        score -= 10
+    if (side == 1 and 50 < r < 75) or (side == -1 and 25 < r < 50):
+        score += 15; why.append(f"RSI {r:.0f}")
+    if abs(c[i]["c"] - c[i]["o"]) >= 0.5 * atr:
+        score += 15; why.append("شمعة قوية")
+    if score < P["MIN_SCORE"]:
+        return None
+    return dict(side="BUY" if side == 1 else "SELL", score=score, atr=atr, price=c[i]["c"], why=why)
+
+
+# ---------------------------------------------------------------- 2) news monitor
+def econ_events():
+    js = requests.get("https://nfs.faireconomy.media/ff_calendar_thisweek.json", timeout=15).json()
+    ev = []
+    for e in js:
+        if e.get("impact") == "High" and e.get("country") == "USD":
+            t = dt.datetime.fromisoformat(e["date"]).astimezone(dt.timezone.utc).replace(tzinfo=None)
+            ev.append((t, e.get("title", "")))
+    return ev
+
+
+def news_blackout(now):
+    try:
+        for t, title in econ_events():
+            if abs((t - now).total_seconds()) <= P["NEWS_BUFFER"] * 60:
+                return True, title
+    except Exception as ex:
+        print("news error:", ex)
+    return False, ""
+
+
+def headlines():
+    try:
+        x = requests.get("https://news.google.com/rss/search?q=gold+price&hl=en-US&gl=US&ceid=US:en",
+                         timeout=15).text
+        return re.findall(r"<item>.*?<title>(.*?)</title>", x, re.S)[:3]
+    except Exception:
+        return []
+
+
+# ---------------------------------------------------------------- 3) entry timer
+def session_ok(t):
+    return t.weekday() < 5 and P["SESSION_START"] <= t.hour < P["SESSION_END"]
+
+
+def entry_timer(now, last_t):
+    if not session_ok(now):
+        return False, "خارج وقت الجلسة"
+    if (now - (last_t + dt.timedelta(minutes=15))).total_seconds() > P["RUN_WINDOW"] * 60:
+        return False, "فاتت لحظة إغلاق الشمعة"
+    return True, "ok"
+
+
+# ---------------------------------------------------------------- 4) exit planner
+def plan_exit(side, entry, atr, min_stop=0.0):
+    s = 1 if side == "BUY" else -1
+    risk = max(P["SL_ATR"] * atr, min_stop * 1.05)
+    return round(entry - s * risk, 2), round(entry + s * P["TP_R"] * risk, 2), risk
+
+
+def trail(side, entry, sl, price, risk, atr):
+    s = 1 if side == "BUY" else -1
+    prof = (price - entry) * s
+    if prof >= 1.5 * risk:
+        new = price - s * atr
+    elif prof >= 1.0 * risk:
+        new = entry + s * 0.1 * risk
+    else:
+        return None
+    return round(new, 2) if (new - sl) * s > 0.01 * risk else None
+
+
+# ---------------------------------------------------------------- 5) Time Machine
+def backtest(c):
+    ind, trades, pos, per_day = build(c), [], None, {}
+    for i in range(60, len(c) - 1):
+        b = c[i]
+        if pos:
+            s = pos["s"]
+            sl_hit = b["l"] <= pos["sl"] if s == 1 else b["h"] >= pos["sl"]
+            tp_hit = b["h"] >= pos["tp"] if s == 1 else b["l"] <= pos["tp"]
+            ex = None
+            if sl_hit:
+                ex = pos["sl"]            # الأسوأ أولًا
+            elif tp_hit:
+                ex = pos["tp"]
+            elif not session_ok(b["t"]):
+                ex = b["o"]
+            else:
+                ns = trail("BUY" if s == 1 else "SELL", pos["e"], pos["sl"], b["c"], pos["risk"], ind["atr"][i])
+                if ns:
+                    pos["sl"] = ns
+            if ex is not None:
+                trades.append(((ex - pos["e"]) * s - P["SPREAD"]) / pos["risk"])
+                pos = None
+        if pos is None:
+            nxt = c[i + 1]
+            day = nxt["t"].date()
+            if not session_ok(nxt["t"]) or per_day.get(day, 0) >= P["MAX_TRADES"]:
+                continue
+            sig = chart_scanner(ind, c, i)
+            if sig:
+                sl, tp, risk = plan_exit(sig["side"], nxt["o"], sig["atr"])
+                pos = dict(s=1 if sig["side"] == "BUY" else -1, e=nxt["o"], sl=sl, tp=tp, risk=risk)
+                per_day[day] = per_day.get(day, 0) + 1
+    return stats(trades)
+
+
+def stats(tr):
+    if not tr:
+        return dict(n=0, win=0, total=0, pf=0, dd=0, avg=0)
+    w = [x for x in tr if x > 0]
+    ls = [x for x in tr if x <= 0]
+    eq = peak = dd = 0
+    for x in tr:
+        eq += x; peak = max(peak, eq); dd = max(dd, peak - eq)
+    return dict(n=len(tr), win=100 * len(w) / len(tr), total=sum(tr), avg=sum(tr) / len(tr),
+                pf=(sum(w) / -sum(ls)) if ls and sum(ls) < 0 else 99, dd=dd)
+
+
+def fmt(s):
+    return (f"صفقات {s['n']} | ربح {s['win']:.0f}% | المجموع {s['total']:+.1f}R | "
+            f"متوسط {s['avg']:+.2f}R | PF {s['pf']:.2f} | أقصى تراجع {s['dd']:.1f}R")
+
+
+def cmd_backtest():
+    cap = Capital()
+    c = fetch_history(cap, int(_e("BT_PAGES", 3)))
+    tg(f"⏪ Time Machine: {len(c)} شمعة ({c[0]['t']:%Y-%m-%d} → {c[-1]['t']:%Y-%m-%d})\n{fmt(backtest(c))}")
+
+
+def cmd_grid():
+    cap = Capital()
+    c = fetch_history(cap, int(_e("BT_PAGES", 3)))
+    base, res = dict(P), []
+    for tp, m, sl, h1 in itertools.product([1.5, 2.0, 3.0], [2.0, 2.5, 3.0, 3.5], [1.0, 1.5, 2.0], [True, False]):
+        P.update(TP_R=tp, ST_MULT=m, SL_ATR=sl, H1_FILTER=h1)
+        s = backtest(c)
+        if s["n"] >= 10:
+            res.append((s["total"], tp, m, sl, h1, s))
+    P.update(base)
+    res.sort(key=lambda x: -x[0])
+    out = ["🧪 أفضل 5 إعدادات (انتبه: قد تكون مبالغة في ملاءمة الماضي):"]
+    for _, tp, m, sl, h1, s in res[:5]:
+        out.append(f"TP_R={tp} ST_MULT={m} SL_ATR={sl} H1={h1}\n  {fmt(s)}")
+    tg("\n".join(out) if res else "لا نتائج كافية (أقل من 10 صفقات لكل إعداد)")
+
+
+# ---------------------------------------------------------------- 6) risk manager
+def market_rules(cap):
+    min_size, min_stop = 0.01, 0.0
+    try:
+        dr = cap.req("GET", f"/markets/{P['EPIC']}")["dealingRules"]
+        min_size = float(dr["minDealSize"]["value"])
+        min_stop = float(dr.get("minNormalStopOrLimitDistance", {}).get("value", 0) or 0)
+    except Exception as ex:
+        print("rules error:", ex)
+    return min_size, min_stop
+
+
+def risk_size(balance, risk, min_size):
+    size = balance * P["RISK_PCT"] / 100 / risk
+    size = round(math.floor(size / min_size) * min_size, 4)
+    size = min(size, P["MAX_SIZE"])
+    return size if size >= min_size else None
+
+
+# ---------------------------------------------------------------- 7) budget manager
+def account(cap):
+    a = cap.req("GET", "/accounts")["accounts"][0]
+    return float(a["balance"]["balance"])
+
+
+def today_stats(cap, now):
+    try:
+        d = now.strftime("%Y-%m-%d")
+        js = cap.req("GET", f"/history/transactions?from={d}T00:00:00&to={d}T23:59:59&type=TRADE")
+        pnl, n = 0.0, 0
+        for t in js.get("transactions", []):
+            s = re.sub(r"[^0-9.\-]", "", str(t.get("profitAndLoss", "0")))
+            pnl += float(s) if s not in ("", "-", ".") else 0.0
+            n += 1
+        return pnl, n
+    except Exception as ex:
+        print("stats error:", ex)
+        return 0.0, 0
+
+
+def budget_ok(balance, pnl, n):
+    if balance < P["MIN_BALANCE"]:
+        return False, "الرصيد أقل من الحد الأدنى"
+    if pnl <= -balance * P["DAILY_LOSS_PCT"] / 100:
+        return False, "وصلنا حد الخسارة اليومي"
+    if n >= P["MAX_TRADES"]:
+        return False, "وصلنا الحد الأقصى للصفقات اليوم"
+    return True, "ok"
+
+
+# ---------------------------------------------------------------- 8) order executor
+def my_positions(cap):
+    return [p["position"] for p in cap.req("GET", "/positions").get("positions", [])
+            if p["market"]["epic"] == P["EPIC"]]
+
+
+def execute(cap, side, size, sl, tp):
+    if DRY_RUN:
+        return "محاكاة (لم يُرسل أمر)"
+    r = cap.req("POST", "/positions", json=dict(epic=P["EPIC"], direction=side, size=size,
+                                                 stopLevel=sl, profitLevel=tp))
+    conf = cap.req("GET", "/confirms/" + r.get("dealReference", ""))
+    return f"{conf.get('dealStatus')} @ {conf.get('level')} {conf.get('reason', '')}"
+
+
+def manage(cap, pos, c, now):
+    side = pos["direction"]
+    if not session_ok(now):
+        if not DRY_RUN:
+            cap.req("DELETE", "/positions/" + pos["dealId"])
+        tg("🔚 إغلاق الصفقة بنهاية الجلسة")
+        return
+    atr = atr_series(c, 14)[-1]
+    if atr is None or not pos.get("profitLevel") or not pos.get("stopLevel"):
+        return
+    risk = abs(pos["profitLevel"] - pos["level"]) / P["TP_R"]
+    ns = trail(side, pos["level"], pos["stopLevel"], c[-1]["c"], risk, atr)
+    if ns:
+        if not DRY_RUN:
+            cap.req("PUT", "/positions/" + pos["dealId"], json=dict(stopLevel=ns, profitLevel=pos["profitLevel"]))
+        tg(f"🔒 نقل الوقف إلى {ns}")
+
+
+# ---------------------------------------------------------------- 9) price alerts
+def price_alerts(cap, now):
+    levels = [float(x) for x in re.split(r"[,\s]+", P["ALERTS"]) if x]
+    if not levels:
+        return
+    c5 = parse_candles(cap.req("GET", f"/prices/{P['EPIC']}?resolution=MINUTE_5&max=5"))
+    if c5 and c5[-1]["t"] + dt.timedelta(minutes=5) > now:
+        c5 = c5[:-1]
+    if len(c5) < 2 or (now - (c5[-1]["t"] + dt.timedelta(minutes=5))).total_seconds() > P["RUN_WINDOW"] * 60:
+        return
+    prev, cur = c5[-2]["c"], c5[-1]["c"]
+    for L in levels:
+        if (prev - L) * (cur - L) < 0 or cur == L:
+            tg(f"🔔 السعر عبر {L} {'صعودًا' if cur > prev else 'هبوطًا'} (الآن {cur:.2f})")
+
+
+# ---------------------------------------------------------------- 10) earnings analyst
+def earnings_digest():
+    try:
+        import yfinance as yf
+    except Exception:
+        return ""
+    lines = []
+    for tk in [x.strip() for x in P["EARNINGS_TICKERS"].split(",") if x.strip()]:
+        try:
+            t = yf.Ticker(tk)
+            d = t.calendar.get("Earnings Date")
+            line = f"{tk}: {d[0] if isinstance(d, list) and d else d}"
+            try:
+                ed = t.get_earnings_dates(limit=6).dropna(subset=["Reported EPS"]).iloc[0]
+                line += f" | آخر مفاجأة EPS {ed['Surprise(%)']:+.1f}%"
+            except Exception:
+                pass
+            lines.append(line)
+        except Exception:
+            continue
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------- التشغيل
+def report(cap, now):
+    bal = account(cap)
+    pnl, n = today_stats(cap, now)
+    ev = []
+    try:
+        ev = [f"{t:%a %H:%M} UTC {title}" for t, title in sorted(econ_events())
+              if 0 <= (t - now).total_seconds() <= 86400]
+    except Exception:
+        pass
+    parts = [f"📊 تقرير اليوم\nالرصيد: {bal:.2f}\nأرباح/خسائر اليوم: {pnl:+.2f} ({n} صفقة)"]
+    if ev:
+        parts.append("أخبار قوية خلال 24 ساعة:\n" + "\n".join(ev))
+    h = headlines()
+    if h:
+        parts.append("عناوين الذهب:\n" + "\n".join("• " + x for x in h))
+    e = earnings_digest()
+    if e:
+        parts.append("أرباح شركات الذهب:\n" + e)
+    tg("\n\n".join(parts))
+
+
+def try_entry(cap, c_closed, c_live, now):
+    ok, why = entry_timer(now, c_closed[-1]["t"])
+    if not ok:
+        print(why)
+        return
+    sig = chart_scanner(build(c_closed), c_closed, len(c_closed) - 1)
+    if not sig:
+        print("لا توجد إشارة")
+        return
+    side = sig["side"]
+    head = f"{'🟢 شراء' if side == 'BUY' else '🔴 بيع'} {P['EPIC']} | نقاط {sig['score']} | " + "، ".join(sig["why"])
+    bal = account(cap)
+    pnl, n = today_stats(cap, now)
+    ok, why = budget_ok(bal, pnl, n)
+    if not ok:
+        tg(f"⛔ {head}\nرُفضت: {why}")
+        return
+    blocked, title = news_blackout(now)
+    if blocked:
+        tg(f"⛔ {head}\nرُفضت: خبر قوي قريب ({title})")
+        return
+    min_size, min_stop = market_rules(cap)
+    entry = c_live[-1]["c"]
+    sl, tp, risk = plan_exit(side, entry, sig["atr"], min_stop)
+    size = risk_size(bal, risk, min_size)
+    if not size:
+        tg(f"⛔ {head}\nرُفضت: المخاطرة لا تسمح بأصغر حجم")
+        return
+    res = execute(cap, side, size, sl, tp)
+    tg(f"{head}\nدخول ~{entry:.2f} | وقف {sl} | هدف {tp} | حجم {size}\n{res}")
+
+
+def run():
+    now = utcnow()
+    cap = Capital()
+    price_alerts(cap, now)
+    live = fetch_candles(cap, 400)
+    closed = closed_only(live, now)
+    if len(closed) < 100:
+        print("بيانات غير كافية")
+        return
+    pos = my_positions(cap)
+    if pos:
+        manage(cap, pos[0], live, now)
+    else:
+        try_entry(cap, closed, live, now)
+    if now.hour == P["REPORT_HOUR"] and now.minute < P["RUN_WINDOW"]:
+        report(cap, now)
 
 
 if __name__ == "__main__":
-    try:
-        main()
-    except Exception as e:
-        notify(f"Error: {e}")
-        sys.exit(1)
+    cmd = sys.argv[1] if len(sys.argv) > 1 else "run"
+    if cmd == "report":
+        report(Capital(), utcnow())
+    elif cmd == "backtest":
+        cmd_backtest()
+    elif cmd == "grid":
+        cmd_grid()
+    else:
+        run()
