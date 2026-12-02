@@ -630,6 +630,12 @@ def backtest():
     c = get_candles(RES_ENTRY, 1000)
     S = sats_series(c)
     n = len(c)
+    h1_at = []
+    if H1_FILTER:                       # (close time, SATS direction) per H1 bar
+        h1c = get_candles(RES_TREND, 1000)
+        H = sats_series(h1c)
+        h1_at = [(parse_t(x["t"]) + timedelta(hours=1), H["dirs"][k])
+                 for k, x in enumerate(h1c)]
     hold_c = max(1, MAX_HOLD_MIN // ENTRY_MIN)
     results, i = [], 60
     while i < n - 1:
@@ -639,6 +645,16 @@ def backtest():
             i += 1
             continue
         d, entry, a = S["dirs"][i], c[i]["c"], S["atr"][i]
+        if H1_FILTER:
+            h1d = None
+            for ct, dr in h1_at:
+                if ct <= close_t:
+                    h1d = dr
+                else:
+                    break
+            if h1d != d:
+                i += 1
+                continue
         stop = stop_distance(entry, S["trails"][i], a)
         sl = entry - d * stop
         legs = [[0.5, TP1_R, True], [0.5, TP2_R, True]]  # weight, tp, open
@@ -687,7 +703,8 @@ def backtest():
            f"Trades: {len(results)} | Win rate: {100 * len(wins) / len(results):.0f}%\n"
            f"Total: {sum(results):+.1f}R | Avg: {sum(results) / len(results):+.2f}R\n"
            f"Profit factor: {pf:.2f} | Max losing streak: {worst}\n"
-           f"(approximate: M15 candles only, spread included, no trailing)")
+           f"(approximate: M15 candles only, spread included, no trailing)\n"
+           f"H1 filter: {H1_FILTER} | mult {SATS_MULT} | TP2 {TP2_R}R")
 
 
 def main():
