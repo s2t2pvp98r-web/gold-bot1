@@ -38,12 +38,12 @@ RES_ENTRY, ENTRY_MIN = "MINUTE_15", 15
 RES_EXIT = "MINUTE_5"
 RES_TREND = "HOUR"
 EMA_FAST, EMA_SLOW, RSI_LEN, ATR_LEN = 20, 50, 14, 14
-BUY_RSI = (45, 68)
-SELL_RSI = (32, 55)
+BUY_RSI = (40, 75)
+SELL_RSI = (25, 60)
 PEAK_RSI_HIGH, PEAK_RSI_LOW = 70, 30
 SL_ATR, TP_ATR = 1.0, 1.5
 MAX_HOLD_MIN = int(os.getenv("MAX_HOLD_MIN", "30"))
-ENTRY_WINDOW_MIN = int(os.getenv("ENTRY_WINDOW_MIN", "10"))
+ENTRY_WINDOW_MIN = int(os.getenv("ENTRY_WINDOW_MIN", "13"))
 MAX_SPREAD = float(os.getenv("MAX_SPREAD", "1.0"))
 SESSION_START, SESSION_END = 7, 20
 ENTRY_END_HOUR = 19
@@ -183,12 +183,12 @@ def atr(candles, n):
 def entry_signal(c15):
     closes = [x["c"] for x in c15]
     last = c15[-1]
-    e20, e50 = ema(closes, EMA_FAST), ema(closes, EMA_SLOW)
+    e20 = ema(closes, EMA_FAST)
     r = rsi_last(closes, RSI_LEN)
     bullish = last["c"] > last["o"]
-    if last["c"] > e20 > e50 and bullish and BUY_RSI[0] <= r <= BUY_RSI[1]:
+    if last["c"] > e20 and bullish and BUY_RSI[0] <= r <= BUY_RSI[1]:
         return "BUY"
-    if last["c"] < e20 < e50 and (not bullish) \
+    if last["c"] < e20 and not bullish \
             and SELL_RSI[0] <= r <= SELL_RSI[1]:
         return "SELL"
     return None
