@@ -1,34 +1,56 @@
-name: gold-bot2
+name: gold-bot
+
 on:
+  schedule:
+    - cron: "*/5 * * * *"      # signal check every 5 minutes (UTC)
+    - cron: "5 7 * * *"        # daily "alive" message at 07:05 UTC
+    - cron: "5 20 * * 1-5"     # daily report at 20:05 UTC (Mon-Fri)
   workflow_dispatch:
     inputs:
-      command:
-        description: run | report | backtest | grid
-        default: run
-concurrency:
-  group: gold-bot2
-  cancel-in-progress: false
+      mode:
+        description: "normal, heartbeat, test_trade, backtest, report or scan"
+        default: "normal"
+        type: choice
+        options:
+          - normal
+          - heartbeat
+          - test_trade
+          - backtest
+          - report
+          - scan
+
+permissions:
+  contents: write              # lets the bot save trades_log.csv
+
 jobs:
-  go:
+  run:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-      - run: pip install -r requirements.txt
-      - run: python bot.py ${{ github.event.inputs.command || 'run' }}
+          python-version: "3.12"
+      - run: pip install requests
+      - run: python gold_bot_once.py
         env:
-          CAPITAL_API_KEY: ${{ secrets.CAPITAL_API_KEY }}
-          CAPITAL_EMAIL: ${{ secrets.CAPITAL_EMAIL }}
-          CAPITAL_PASSWORD: ${{ secrets.CAPITAL_PASSWORD }}
-          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          DRY_RUN: ${{ vars.DRY_RUN || 'true' }}
-          TP_R: ${{ vars.TP_R }}
-          ST_MULT: ${{ vars.ST_MULT }}
-          SL_ATR: ${{ vars.SL_ATR }}
-          H1_FILTER: ${{ vars.H1_FILTER }}
-          RISK_PCT: ${{ vars.RISK_PCT }}
-          ALERTS: ${{ vars.ALERTS }}
+          DRY_RUN: "false"         # "true" = signals only, no DEMO orders
+          MODE: ${{ github.event.inputs.mode || (github.event.schedule == '5 7 * * *' && 'heartbeat') || (github.event.schedule == '5 20 * * 1-5' && 'report') || 'normal' }}
+          CAP_API_KEY: ${{ secrets.CAP_API_KEY }}
+          CAP_EMAIL: ${{ secrets.CAP_EMAIL }}
+          CAP_PASSWORD: ${{ secrets.CAP_PASSWORD }}
+          TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      - name: Save trade log
+        if: always()
+        run: |
+          if [ -n "$(git status --porcelain trades_log.csv)" ]; then
+            git config user.name "gold-bot"
+            git config user.email "gold-bot@users.noreply.github.com"
+            git add trades_log.csv
+            git commit -m "trade log"
+            for i in 1 2 3; do
+              git pull --rebase && git push && break
+              sleep 5
+            done
+          fi
