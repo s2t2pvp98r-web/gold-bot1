@@ -1,31 +1,26 @@
 """
-Gold M15 trend bot, ONE-SHOT version for GitHub Actions (v9).
-Run every 5 min.  DEMO server only.  Educational code, no profit guarantee.
+Gold M15 day-trader bot, ONE-SHOT version for GitHub Actions (v8).
+Run every 5 min.
 
-STRATEGY = Self-Aware Trend System style (inspired by WillyAlgoTrader's SATS).
-NOTE: this is my own re-implementation from the public description, NOT the
-original source code. The original TQI factors/constants may differ.
-
-  1) Trend Quality Index (TQI, 0-100) = mean of 4 factors:
-       efficiency (directional move / total path), persistence (share of
-       bars on one side of EMA20), EMA20 slope vs ATR, volatility stability.
-  2) SuperTrend bands whose multiplier is modulated NON-linearly by TQI
-     (high quality -> tight bands, low quality -> wide bands) and made
-     slightly asymmetric (SATS_ASYM).
-  3) Two flips: price flip (close breaks the band) and "character" flip
-     (quality collapses + price turns against the trend before a break).
-  4) ENTRY : fresh flip (age <= MAX_TREND_AGE bars) and TQI >= MIN_TQI,
-             optional H1 SATS agreement (H1_FILTER=true).
-  5) PROFIT PLAN (R multiples, R = stop distance):
-       - 2 half-size positions: TP1 = 1R, TP2 = 2.5R
-       - stop-loss from the SATS band (clamped 0.8-2.0 ATR)
-       - when price reaches +1R the stop moves to break-even
-       - after break-even the stop trails the SATS band (never loosens)
-       - exit early if SATS flips against the position, or time limit
-  6) Filters: session, fixed + calendar news window, spread, daily loss
-     limit, one entry per flip, risk-based position size.
+ENTRY (checked right after each M15 candle closes):
+  BUY  : close > EMA20 > EMA50, bullish candle, RSI(14) in 45..68
+  SELL : close < EMA20 < EMA50, bearish candle, RSI(14) in 32..55
+  + H1 trend filter (BUY only if H1 up, SELL only if H1 down)
+  + time filter 07:00-19:00 UTC Mon-Fri, fixed news window 13:15-13:45 UTC
+  + NEWS FILTER: no entry within NEWS_BEFORE/AFTER minutes of a
+    high-impact USD event (free economic calendar)
+  + spread filter, one position at a time
+RISK: size from RISK_PCT % of balance and ATR stop; daily loss limit.
+EXIT: M5 RSI peak, time limit, ATR stop/take profit, flat after 20:00 UTC.
+EXTRAS:
+  - trades_log.csv : OPEN / CLOSE / SCAN_ALERT / DAY_SUMMARY events
+    (the workflow commits it to the repo)
+  - MODE=report    : daily report of today's closed trades (20:05 UTC)
+  - SCANNER        : watches SCAN_EPICS, sends ALERTS only (never trades)
+  - MODE=scan      : market snapshot of GOLD + scanned instruments
 MODE (env var): normal | heartbeat | test_trade | backtest | report | scan
-Keys come from GitHub Secrets.
+Keys come from GitHub Secrets. DEMO server only.
+Educational code, no profit guarantee.
 """
 import csv
 import os
@@ -40,29 +35,17 @@ SCAN_EPICS = [s.strip() for s in os.getenv(
     "SCAN_EPICS", "SILVER,OIL_CRUDE,EURUSD,US500,BTCUSD").split(",")
     if s.strip() and s.strip() != EPIC]
 RES_ENTRY, ENTRY_MIN = "MINUTE_15", 15
+RES_EXIT = "MINUTE_5"
 RES_TREND = "HOUR"
-ATR_LEN = 14
-
-# --- SATS parameters ---
-SATS_MULT = float(os.getenv("SATS_MULT", "2.0"))        # base band multiplier
-SATS_QUALITY = float(os.getenv("SATS_QUALITY", "0.8"))  # TQI influence
-SATS_ASYM = float(os.getenv("SATS_ASYM", "0.15"))       # 0 = symmetric
-SATS_COLLAPSE = float(os.getenv("SATS_COLLAPSE", "0.15"))
-MIN_TQI = float(os.getenv("MIN_TQI", "30"))             # 0-100
-MAX_TREND_AGE = int(os.getenv("MAX_TREND_AGE", "2"))    # bars after flip
-H1_FILTER = os.getenv("H1_FILTER", "false").lower() == "true"
-
-# --- profit plan ---
-TP1_R = float(os.getenv("TP1_R", "1.0"))
-TP2_R = float(os.getenv("TP2_R", "2.5"))
-BE_TRIGGER_R = float(os.getenv("BE_TRIGGER_R", "1.0"))
-SL_MIN_ATR, SL_MAX_ATR = 0.8, 2.0
-MAX_HOLD_MIN = int(os.getenv("MAX_HOLD_MIN", "240"))
-
-# --- filters / risk ---
+EMA_FAST, EMA_SLOW, RSI_LEN, ATR_LEN = 20, 50, 14, 14
+BUY_RSI = (45, 68)
+SELL_RSI = (32, 55)
+PEAK_RSI_HIGH, PEAK_RSI_LOW = 70, 30
+SL_ATR, TP_ATR = 1.0, 1.5
+MAX_HOLD_MIN = int(os.getenv("MAX_HOLD_MIN", "30"))
+ENTRY_WINDOW_MIN = int(os.getenv("ENTRY_WINDOW_MIN", "10"))
 MAX_SPREAD = float(os.getenv("MAX_SPREAD", "1.0"))
-SESSION_START = int(os.getenv("SESSION_START", "1"))    # UTC hour
-SESSION_END = 20
+SESSION_START, SESSION_END = 7, 20
 ENTRY_END_HOUR = 19
 NEWS_BLOCK = (13 * 60 + 15, 13 * 60 + 45)   # fixed fallback window (UTC)
 NEWS_BEFORE_MIN = int(os.getenv("NEWS_BEFORE_MIN", "30"))
@@ -145,7 +128,7 @@ def already_logged(key):
         return False
 
 
-# ---------------- market data ----------------
+# ---------------- market data & indicators ----------------
 def parse_t(t):
     return datetime.fromisoformat(t[:19]).replace(tzinfo=timezone.utc)
 
@@ -168,25 +151,12 @@ def get_candles(resolution, count=150, epic=None):
     return out
 
 
-# ---------------- indicators ----------------
-def ema_series(vals, n):
+def ema(values, n):
     k = 2 / (n + 1)
-    out = [vals[0]]
-    for v in vals[1:]:
-        out.append(v * k + out[-1] * (1 - k))
-    return out
-
-
-def atr_series(c, n):
-    trs = [c[0]["h"] - c[0]["l"]]
-    for i in range(1, len(c)):
-        h, l, pc = c[i]["h"], c[i]["l"], c[i - 1]["c"]
-        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
-    out, a = [], trs[0]
-    for i, tr in enumerate(trs):
-        a = sum(trs[:i + 1]) / (i + 1) if i < n else (a * (n - 1) + tr) / n
-        out.append(a)
-    return out
+    e = sum(values[:n]) / n
+    for v in values[n:]:
+        e = v * k + e * (1 - k)
+    return e
 
 
 def rsi_last(closes, n):
@@ -202,104 +172,56 @@ def rsi_last(closes, n):
     return 100.0 if al == 0 else 100 - 100 / (1 + ag / al)
 
 
-def clip01(x):
-    return max(0.0, min(1.0, x))
+def atr(candles, n):
+    trs = []
+    for i in range(1, len(candles)):
+        h, l, pc = candles[i]["h"], candles[i]["l"], candles[i - 1]["c"]
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    return sum(trs[-n:]) / n
 
 
-def tqi_at(i, closes, e20, atrs):
-    """Trend Quality Index of bar i, 0..1 (mean of 4 factors)."""
-    n = 14
-    if i < n:
-        return 0.5
-    path = sum(abs(closes[j] - closes[j - 1]) for j in range(i - n + 1, i + 1))
-    eff = abs(closes[i] - closes[i - n]) / path if path else 0.0
-    above = sum(1 for j in range(i - n + 1, i + 1)
-                if closes[j] > e20[j]) / n
-    pers = abs(2 * above - 1)
-    slope = clip01(abs(e20[i] - e20[max(0, i - 5)]) / (1.5 * atrs[i])) \
-        if atrs[i] else 0.0
-    lo = max(0, i - 49)
-    avg = sum(atrs[lo:i + 1]) / (i - lo + 1)
-    stab = 1 - min(1.0, abs(atrs[i] / avg - 1)) if avg else 0.5
-    return (eff + pers + slope + stab) / 4
+def entry_signal(c15):
+    closes = [x["c"] for x in c15]
+    last = c15[-1]
+    e20, e50 = ema(closes, EMA_FAST), ema(closes, EMA_SLOW)
+    r = rsi_last(closes, RSI_LEN)
+    bullish = last["c"] > last["o"]
+    if last["c"] > e20 > e50 and bullish and BUY_RSI[0] <= r <= BUY_RSI[1]:
+        return "BUY"
+    if last["c"] < e20 < e50 and (not bullish) \
+            and SELL_RSI[0] <= r <= SELL_RSI[1]:
+        return "SELL"
+    return None
 
 
-def sats_series(c):
-    """Run the SATS engine over all candles."""
-    n = len(c)
-    closes = [x["c"] for x in c]
-    e20 = ema_series(closes, 20)
-    at = atr_series(c, ATR_LEN)
-    tq = [tqi_at(i, closes, e20, at) for i in range(n)]
-    dirs, trails, flips = [1] * n, [0.0] * n, [False] * n
-    d, fu, fl = 1, None, None
-    for i in range(n):
-        if i < ATR_LEN:
-            trails[i] = closes[i]
-            continue
-        q = tq[i]
-        s = q * q * (3 - 2 * q)                      # smoothstep (non-linear)
-        mult = SATS_MULT * (1 + SATS_QUALITY * (0.5 - s))
-        hl2 = (c[i]["h"] + c[i]["l"]) / 2
-        up = hl2 + mult * (1 - SATS_ASYM) * at[i]
-        lo = hl2 - mult * (1 + SATS_ASYM) * at[i]
-        if fu is None:
-            fu, fl = up, lo
-        else:
-            pc = closes[i - 1]
-            fu = up if (up < fu or pc > fu) else fu
-            fl = lo if (lo > fl or pc < fl) else fl
-        prev = d
-        if d == -1 and closes[i] > fu:
-            d = 1
-        elif d == 1 and closes[i] < fl:
-            d = -1
-        flipped = d != prev
-        if not flipped and i >= 6:                   # character flip
-            collapsed = q < SATS_COLLAPSE and tq[i - 5] - q >= 0.15
-            bull = c[i]["c"] > c[i]["o"]
-            against = (closes[i] < e20[i] and not bull) if d == 1 else \
-                      (closes[i] > e20[i] and bull)
-            if collapsed and against:
-                d, flipped = -d, True
-                passive = SATS_MULT * 1.2 * at[i]
-                fl, fu = closes[i] - passive, closes[i] + passive
-        dirs[i] = d
-        flips[i] = flipped
-        trails[i] = fl if d == 1 else fu
-    return {"dirs": dirs, "trails": trails, "tqi": tq, "flips": flips,
-            "atr": at}
+def m15_state(closes):
+    e20, e50 = ema(closes, EMA_FAST), ema(closes, EMA_SLOW)
+    return "up" if closes[-1] > e20 > e50 else \
+        "down" if closes[-1] < e20 < e50 else "mixed"
 
 
-def sats_state(c):
-    s = sats_series(c)
-    last = len(c) - 1
-    j = last
-    while j > 0 and not s["flips"][j]:
-        j -= 1
-    return {"dir": s["dirs"][last], "tqi": s["tqi"][last] * 100,
-            "trail": s["trails"][last], "atr": s["atr"][last],
-            "age": last - j, "flip_t": c[j]["t"], "flip_px": c[j]["c"]}
+def h1_trend(c1h):
+    closes = [x["c"] for x in c1h]
+    e20, e50 = ema(closes, EMA_FAST), ema(closes, EMA_SLOW)
+    if e20 > e50 and closes[-1] > e50:
+        return "UP"
+    if e20 < e50 and closes[-1] < e50:
+        return "DOWN"
+    return "FLAT"
 
 
-def entry_signal(st, price):
-    """BUY / SELL / None, plus a short reason when None."""
-    if st["age"] > MAX_TREND_AGE:
-        return None, f"last flip is {st['age']} bars old"
-    if st["tqi"] < MIN_TQI:
-        return None, f"TQI {st['tqi']:.0f} < {MIN_TQI:.0f}"
-    if abs(price - st["flip_px"]) > st["atr"]:
-        return None, "price ran more than 1 ATR from the flip"
-    if st["dir"] == 1 and price <= st["trail"]:
-        return None, "price under the trail"
-    if st["dir"] == -1 and price >= st["trail"]:
-        return None, "price over the trail"
-    return ("BUY" if st["dir"] == 1 else "SELL"), ""
+def trend_ok(sig, trend):
+    return (sig == "BUY" and trend == "UP") or \
+           (sig == "SELL" and trend == "DOWN")
 
 
-def stop_distance(price, trail, a):
-    d = abs(price - trail) + 0.25 * a
-    return max(SL_MIN_ATR * a, min(SL_MAX_ATR * a, d))
+def candle_is_fresh(t, minutes):
+    try:
+        closed = parse_t(t) + timedelta(minutes=minutes)
+    except Exception:
+        return True
+    return datetime.now(timezone.utc) - closed <= \
+        timedelta(minutes=ENTRY_WINDOW_MIN)
 
 
 # ---------------- time filters ----------------
@@ -316,6 +238,7 @@ def can_enter_time(now):
 
 # ---------------- economic calendar / news filter ----------------
 def fetch_calendar():
+    """High-impact USD events of this week, as (utc_time, title, fc, prev)."""
     r = requests.get(CAL_URL, timeout=10,
                      headers={"User-Agent": "Mozilla/5.0"})
     r.raise_for_status()
@@ -370,6 +293,7 @@ def get_balance():
 
 
 def today_trades():
+    """Closed trades of today (UTC) as [(time, name, pnl)] or None."""
     now = datetime.now(timezone.utc)
     try:
         data = api("GET", "/api/v1/history/transactions", params={
@@ -397,21 +321,24 @@ def today_pnl():
     return None if trades is None else sum(p for _, _, p in trades)
 
 
-def calc_size(stop, balance):
-    if not balance or stop <= 0:
+def calc_size(atr_value, balance):
+    if not balance:
         return SIZE
     risk_money = balance * RISK_PCT / 100
+    stop = SL_ATR * atr_value
+    if stop <= 0:
+        return SIZE
     return max(0.01, min(MAX_SIZE, round(risk_money / stop, 2)))
 
 
 # ---------------- orders ----------------
-def order_body(direction, stop, tp_r, size):
+def order_body(direction, atr_value, size=None):
     return {
         "epic": EPIC,
         "direction": direction,
-        "size": size,
-        "stopDistance": round(stop, 2),
-        "profitDistance": round(stop * tp_r, 2),
+        "size": size if size else SIZE,
+        "stopDistance": round(SL_ATR * atr_value, 2),
+        "profitDistance": round(TP_ATR * atr_value, 2),
     }
 
 
@@ -433,41 +360,17 @@ def held_minutes(pos):
         return 0
 
 
-def place_orders(sig, stop, size, price, detail):
-    """Two half positions: TP1 and TP2 (one if the size is too small)."""
-    half = round(size / 2, 2)
-    if half >= 0.01:
-        legs = [(half, TP1_R), (round(size - half, 2), TP2_R)]
-    else:
-        legs = [(size, TP2_R)]
-    opened = 0
-    for sz, tp_r in legs:
-        res = api("POST", "/api/v1/positions",
-                  json=order_body(sig, stop, tp_r, sz))
-        ref = res.get("dealReference")
-        time.sleep(2)
-        conf = api("GET", f"/api/v1/confirms/{ref}") if ref else {}
-        status = conf.get("dealStatus", "?")
-        if status == "ACCEPTED":
-            opened += 1
-            log_row("OPEN", sig, f"{price:.2f}", sz, f"{detail} | TP {tp_r}R")
-        else:
-            notify(f"Order NOT accepted: {status} {conf.get('reason', '')}")
-            log_row("REJECTED", sig, f"{price:.2f}", sz,
-                    f"{status} {conf.get('reason', '')}")
-    if opened:
-        notify(f"Order(s) placed (demo): {opened} leg(s), SL + TP on each.")
-
-
-def manage_positions(positions, st):
-    """Early exits, break-even and SATS trailing stop."""
+def manage_exits(positions):
+    c5 = get_candles(RES_EXIT)
+    r5 = rsi_last([x["c"] for x in c5], RSI_LEN)
     for p in positions:
-        pos, mk = p["position"], p["market"]
+        pos = p["position"]
         d = pos["direction"]
-        dirn = 1 if d == "BUY" else -1
         reason = None
-        if st["dir"] != dirn:
-            reason = "SATS trend flipped against the position"
+        if d == "BUY" and r5 >= PEAK_RSI_HIGH:
+            reason = f"peak reached (M5 RSI {r5:.0f})"
+        elif d == "SELL" and r5 <= PEAK_RSI_LOW:
+            reason = f"peak reached (M5 RSI {r5:.0f})"
         elif held_minutes(pos) >= MAX_HOLD_MIN:
             reason = f"time limit ({MAX_HOLD_MIN} min)"
         if reason:
@@ -475,33 +378,6 @@ def manage_positions(positions, st):
             notify(f"Closed {d} {EPIC}: {reason} | P/L {pos.get('upl')}")
             log_row("CLOSE", d, "", pos.get("size", ""),
                     f"{reason} | upl {pos.get('upl')}")
-            continue
-        try:
-            lvl = float(pos["level"])
-            sl = pos.get("stopLevel")
-            if sl is None:
-                continue
-            sl = float(sl)
-            px = float(mk["bid"] if d == "BUY" else mk["offer"])
-            new_sl = None
-            if dirn * (sl - lvl) < 0:                 # still before break-even
-                r = abs(lvl - sl)
-                if dirn * (px - lvl) >= BE_TRIGGER_R * r:
-                    new_sl = lvl + dirn * 0.1 * r
-            else:                                     # trail with the SATS band
-                cand = st["trail"]
-                if dirn * (cand - sl) > 0 and dirn * (px - cand) > 0:
-                    new_sl = cand
-            if new_sl is not None:
-                body = {"stopLevel": round(new_sl, 2)}
-                if pos.get("profitLevel") is not None:
-                    body["profitLevel"] = float(pos["profitLevel"])
-                api("PUT", f"/api/v1/positions/{pos['dealId']}", json=body)
-                notify(f"{d} {EPIC}: stop moved to {new_sl:.2f}")
-                log_row("STOP_MOVE", d, "", pos.get("size", ""),
-                        f"stop {sl:.2f} -> {new_sl:.2f}")
-        except Exception as e:
-            print(f"Stop update skipped: {e}")
 
 
 def close_all():
@@ -537,28 +413,34 @@ def scan_market(snapshot=False):
     for ep in ([EPIC] if snapshot else []) + SCAN_EPICS:
         try:
             c15 = get_candles(RES_ENTRY, 150, ep)
-            st = sats_state(c15)
-            price = c15[-1]["c"]
-            name = "UP" if st["dir"] == 1 else "DOWN"
+            c1h = get_candles(RES_TREND, 150, ep)
+            closes = [x["c"] for x in c15]
+            price = closes[-1]
+            trend = h1_trend(c1h)
+            r = rsi_last(closes, RSI_LEN)
+            a = atr(c15, ATR_LEN)
             if snapshot:
-                lines.append(f"{ep}: {price:.2f} | SATS {name} "
-                             f"(age {st['age']}) | TQI {st['tqi']:.0f} | "
-                             f"ATR {100 * st['atr'] / price:.2f}%")
+                lines.append(f"{ep}: {price:.2f} | M15 {m15_state(closes)} | "
+                             f"H1 {trend} | RSI {r:.0f} | "
+                             f"ATR {100 * a / price:.2f}%")
                 continue
-            if st["age"] > 1 or st["tqi"] < MIN_TQI:
+            sig = entry_signal(c15)
+            if not (sig and trend_ok(sig, trend)):
                 continue
-            key = f"{ep}|{st['flip_t']}"
+            closed = parse_t(c15[-1]["t"]) + timedelta(minutes=ENTRY_MIN)
+            if now - closed > timedelta(minutes=ENTRY_WINDOW_MIN):
+                continue
+            key = f"{ep}|{c15[-1]['t']}"
             if already_logged(key):
                 continue
-            sig = "BUY" if st["dir"] == 1 else "SELL"
-            notify(f"Scanner: {ep} {sig} @ {price:.2f} | TQI {st['tqi']:.0f} "
-                   f"| ATR {st['atr']:.2f} (alert only, not traded)")
+            notify(f"Scanner: {ep} {sig} @ {price:.2f} | H1 {trend} | "
+                   f"RSI {r:.0f} | ATR {a:.2f} (alert only, not traded)")
             log_row("SCAN_ALERT", sig, f"{price:.2f}", "", key)
         except Exception as e:
             print(f"Scan {ep} skipped: {e}")
     if snapshot:
-        notify(f"Market snapshot (UTC {now:%H:%M}):\n"
-               + ("\n".join(lines) or "no data"))
+        notify("Market snapshot (UTC "
+               f"{now:%H:%M}):\n" + ("\n".join(lines) or "no data"))
 
 
 # ---------------- reports & modes ----------------
@@ -584,32 +466,26 @@ def daily_report():
             f"trades {len(trades)} | net {total:+.2f} | balance {bal}")
 
 
-def heartbeat(c15, st):
+def heartbeat(c15):
+    closes = [x["c"] for x in c15]
     now = datetime.now(timezone.utc)
-    h1 = "off"
-    if H1_FILTER:
-        try:
-            h1 = "UP" if sats_state(get_candles(RES_TREND))["dir"] == 1 \
-                else "DOWN"
-        except Exception:
-            h1 = "?"
-    price = c15[-1]["c"]
-    sig, why = entry_signal(st, price)
+    try:
+        h1 = h1_trend(get_candles(RES_TREND))
+    except Exception:
+        h1 = "?"
     bal, pnl = get_balance(), today_pnl()
-    notify(f"Bot alive | {EPIC} {price:.2f} | SATS "
-           f"{'UP' if st['dir'] == 1 else 'DOWN'} age {st['age']} | "
-           f"TQI {st['tqi']:.0f} | trail {st['trail']:.2f} | "
-           f"ATR {st['atr']:.2f} | H1 {h1}\n"
-           f"signal now: {sig or 'none (' + why + ')'} | balance {bal} | "
+    notify(f"Bot alive | {EPIC} {closes[-1]:.2f} | M15 {m15_state(closes)} | "
+           f"H1 {h1} | RSI {rsi_last(closes, RSI_LEN):.0f} | "
+           f"ATR {atr(c15, ATR_LEN):.2f} | balance {bal} | "
            f"today P/L {pnl} | can_enter={can_enter_time(now)} | "
            f"dry_run={DRY_RUN}\n{todays_events_text(now)}")
 
 
 def test_trade(c15):
     assert "demo-api" in BASE, "test_trade is only allowed on the DEMO server"
-    a = atr_series(c15, ATR_LEN)[-1]
+    a = atr(c15, ATR_LEN)
     ref = api("POST", "/api/v1/positions",
-              json=order_body("BUY", a, 1.5, SIZE))["dealReference"]
+              json=order_body("BUY", a))["dealReference"]
     time.sleep(2)
     conf = api("GET", f"/api/v1/confirms/{ref}")
     if conf.get("dealStatus") != "ACCEPTED":
@@ -626,68 +502,46 @@ def test_trade(c15):
 
 
 def backtest():
-    """Replay SATS + the R plan on the last ~1000 M15 candles (approximate)."""
-    c = get_candles(RES_ENTRY, 1000)
-    S = sats_series(c)
-    n = len(c)
-    h1_at = []
-    if H1_FILTER:                       # (close time, SATS direction) per H1 bar
-        h1c = get_candles(RES_TREND, 1000)
-        H = sats_series(h1c)
-        h1_at = [(parse_t(x["t"]) + timedelta(hours=1), H["dirs"][k])
-                 for k, x in enumerate(h1c)]
+    """Replay the strategy on the last ~1000 M15 candles (approximate)."""
+    c15 = get_candles(RES_ENTRY, 1000)
+    c1h = get_candles(RES_TREND, 1000)
+    trend_at = {}
+    for i in range(EMA_SLOW + 5, len(c1h)):
+        trend_at[parse_t(c1h[i]["t"])] = h1_trend(c1h[max(0, i - 149):i + 1])
+
     hold_c = max(1, MAX_HOLD_MIN // ENTRY_MIN)
-    results, i = [], 60
-    while i < n - 1:
-        close_t = parse_t(c[i]["t"]) + timedelta(minutes=ENTRY_MIN)
-        if not (S["flips"][i] and S["tqi"][i] * 100 >= MIN_TQI
-                and can_enter_time(close_t)):
+    results, i = [], EMA_SLOW + 20
+    while i < len(c15) - 1:
+        close_t = parse_t(c15[i]["t"]) + timedelta(minutes=ENTRY_MIN)
+        w = c15[max(0, i - 148):i + 1]
+        sig = entry_signal(w) if can_enter_time(close_t) else None
+        if sig:
+            boundary = close_t.replace(minute=0, second=0, microsecond=0)
+            tr = trend_at.get(boundary - timedelta(hours=1))
+            if not (tr and trend_ok(sig, tr)):
+                sig = None
+        if not sig:
             i += 1
             continue
-        d, entry, a = S["dirs"][i], c[i]["c"], S["atr"][i]
-        if H1_FILTER:
-            h1d = None
-            for ct, dr in h1_at:
-                if ct <= close_t:
-                    h1d = dr
-                else:
-                    break
-            if h1d != d:
-                i += 1
-                continue
-        stop = stop_distance(entry, S["trails"][i], a)
-        sl = entry - d * stop
-        legs = [[0.5, TP1_R, True], [0.5, TP2_R, True]]  # weight, tp, open
-        total, end, last_j = 0.0, min(i + hold_c, n - 1), i
+        a = atr(w, ATR_LEN)
+        entry, sl, tp = c15[i]["c"], SL_ATR * a, TP_ATR * a
+        d = 1 if sig == "BUY" else -1
+        pnl, end = None, min(i + hold_c, len(c15) - 1)
         for j in range(i + 1, end + 1):
-            cj, last_j = c[j], j
-            if (cj["l"] <= sl) if d == 1 else (cj["h"] >= sl):
-                for lg in legs:
-                    if lg[2]:
-                        total += lg[0] * d * (sl - entry) / stop
-                        lg[2] = False
+            cj = c15[j]
+            hit_sl = cj["l"] <= entry - sl if d == 1 else cj["h"] >= entry + sl
+            hit_tp = cj["h"] >= entry + tp if d == 1 else cj["l"] <= entry - tp
+            if hit_sl:
+                pnl, end = -sl, j
                 break
-            for lg in legs:
-                if lg[2]:
-                    tp_px = entry + d * lg[1] * stop
-                    if (cj["h"] >= tp_px) if d == 1 else (cj["l"] <= tp_px):
-                        total += lg[0] * lg[1]
-                        lg[2] = False
-                        sl = entry                     # break-even
-            if not any(lg[2] for lg in legs):
+            if hit_tp:
+                pnl, end = tp, j
                 break
-            if S["dirs"][j] != d:
-                for lg in legs:
-                    if lg[2]:
-                        total += lg[0] * d * (cj["c"] - entry) / stop
-                        lg[2] = False
-                break
-        for lg in legs:
-            if lg[2]:
-                total += lg[0] * d * (c[last_j]["c"] - entry) / stop
-        total -= c[i]["spread"] / stop
-        results.append(total)
-        i = last_j + 1
+        if pnl is None:
+            pnl = d * (c15[end]["c"] - entry)
+        pnl -= c15[i]["spread"]
+        results.append(pnl / sl)
+        i = end + 1
 
     if not results:
         notify("Backtest: no trades in the period.")
@@ -699,12 +553,11 @@ def backtest():
         streak = streak + 1 if r <= 0 else 0
         worst = max(worst, streak)
     pf = (sum(wins) / gross_loss) if gross_loss else float("inf")
-    notify(f"Backtest {EPIC} M15 SATS ({c[0]['t'][:10]} -> {c[-1]['t'][:10]})\n"
+    notify(f"Backtest {EPIC} M15 ({c15[0]['t'][:10]} -> {c15[-1]['t'][:10]})\n"
            f"Trades: {len(results)} | Win rate: {100 * len(wins) / len(results):.0f}%\n"
            f"Total: {sum(results):+.1f}R | Avg: {sum(results) / len(results):+.2f}R\n"
            f"Profit factor: {pf:.2f} | Max losing streak: {worst}\n"
-           f"(approximate: M15 candles only, spread included, no trailing)\n"
-           f"H1 filter: {H1_FILTER} | mult {SATS_MULT} | TP2 {TP2_R}R")
+           f"(approximate: M15 candles only, spread included)")
 
 
 def main():
@@ -720,16 +573,15 @@ def main():
         return
 
     c15 = get_candles(RES_ENTRY)
-    if len(c15) < 80:
+    if len(c15) < EMA_SLOW + 20:
         print("Not enough candles.")
         return
-    st = sats_state(c15)
 
     if MODE == "test_trade":
         test_trade(c15)
         return
     if MODE == "heartbeat":
-        heartbeat(c15, st)
+        heartbeat(c15)
         return
 
     now = datetime.now(timezone.utc)
@@ -744,7 +596,7 @@ def main():
     positions = open_positions()
     if positions:
         if not DRY_RUN:
-            manage_positions(positions, st)
+            manage_exits(positions)
         else:
             print("Position open (dry run: exits not managed).")
         return
@@ -753,21 +605,18 @@ def main():
         print("No entries now (late session or news window).")
         return
 
-    price = c15[-1]["c"]
-    sig, why = entry_signal(st, price)
+    sig = entry_signal(c15)
     if not sig:
-        print(f"No entry: {why}.")
+        print("No entry.")
         return
-    key = f"{EPIC}|{st['flip_t']}"
-    if already_logged(key):
-        print("This flip was already handled.")
+    if not candle_is_fresh(c15[-1]["t"], ENTRY_MIN):
+        print("Candle is not fresh, skipping.")
         return
 
-    if H1_FILTER:
-        h1 = sats_state(get_candles(RES_TREND))
-        if h1["dir"] != st["dir"]:
-            print(f"Signal {sig} rejected: H1 SATS disagrees.")
-            return
+    trend = h1_trend(get_candles(RES_TREND))
+    if not trend_ok(sig, trend):
+        print(f"Signal {sig} rejected: H1 trend is {trend}.")
+        return
 
     spread = c15[-1]["spread"]
     if spread > MAX_SPREAD:
@@ -787,17 +636,28 @@ def main():
     if blocked is None:
         print("News calendar unavailable: using the fixed window only.")
 
-    stop = stop_distance(price, st["trail"], st["atr"])
-    size = calc_size(stop, balance)
-    detail = (f"{key} | SL {stop:.2f} | TP1 {TP1_R}R TP2 {TP2_R}R | "
-              f"TQI {st['tqi']:.0f}")
-    notify(f"Signal {sig} {EPIC} @ {price:.2f} | TQI {st['tqi']:.0f} | "
-           f"size {size} | SL {stop:.2f} | TP {TP1_R}R/{TP2_R}R | "
+    a = atr(c15, ATR_LEN)
+    size = calc_size(a, balance)
+    price = c15[-1]["c"]
+    notify(f"Signal {sig} {EPIC} @ {price:.2f} | H1 {trend} | size {size} | "
+           f"SL {SL_ATR * a:.2f} TP {TP_ATR * a:.2f} | "
            f"spread {spread:.2f} (dry_run={DRY_RUN})")
+    detail = f"SL {SL_ATR * a:.2f} TP {TP_ATR * a:.2f} H1 {trend}"
     if DRY_RUN:
         log_row("SIGNAL_DRY", sig, f"{price:.2f}", size, detail)
         return
-    place_orders(sig, stop, size, price, detail)
+    res = api("POST", "/api/v1/positions", json=order_body(sig, a, size))
+    ref = res.get("dealReference")
+    time.sleep(2)
+    conf = api("GET", f"/api/v1/confirms/{ref}") if ref else {}
+    status = conf.get("dealStatus", "?")
+    if status == "ACCEPTED":
+        notify("Order placed (demo) with SL and TP.")
+        log_row("OPEN", sig, f"{price:.2f}", size, detail)
+    else:
+        notify(f"Order NOT accepted: {status} {conf.get('reason', '')}")
+        log_row("REJECTED", sig, f"{price:.2f}", size,
+                f"{status} {conf.get('reason', '')}")
 
 
 if __name__ == "__main__":
