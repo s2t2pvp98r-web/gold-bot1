@@ -1,5 +1,5 @@
 """
-Gold M15 day-trader bot, ONE-SHOT version for GitHub Actions (v8).
+Gold M15 day-trader bot, ONE-SHOT version for GitHub Actions (v10).
 Run every 5 min.
 
 ENTRY (checked right after each M15 candle closes):
@@ -10,14 +10,25 @@ ENTRY (checked right after each M15 candle closes):
   + NEWS FILTER: no entry within NEWS_BEFORE/AFTER minutes of a
     high-impact USD event (free economic calendar)
   + spread filter, one position at a time
+NEW IN v10 (each one can be switched off with USE_xxx = false):
+  + USE_ADX      : M15 ADX(14) >= ADX_MIN (trade trends, skip chop)
+  + USE_REGIME   : ATR must be 0.7x..2.0x its 100-candle average
+                   (skip dead markets and news spikes)
+  + USE_PULLBACK : price must have touched the EMA20 zone in the last
+                   PULLBACK_BARS candles (buy dips / sell rallies,
+                   do not chase extended moves)
+  + USE_BE       : stop moves to breakeven (+0.1R) after +1R profit
+  + DAILY LIMITS : max MAX_TRADES_DAY trades and MAX_LOSS_STREAK losses
+                   in a row per day (plus the daily % loss limit)
 RISK: size from RISK_PCT % of balance and ATR stop; daily loss limit.
 EXIT: M5 RSI peak, time limit, ATR stop/take profit, flat after 20:00 UTC.
 EXTRAS:
   - trades_log.csv : OPEN / CLOSE / SCAN_ALERT / DAY_SUMMARY events
-    (the workflow commits it to the repo)
   - MODE=report    : daily report of today's closed trades (20:05 UTC)
   - SCANNER        : watches SCAN_EPICS, sends ALERTS only (never trades)
   - MODE=scan      : market snapshot of GOLD + scanned instruments
+  - MODE=backtest  : replays ~4000 M15 candles and COMPARES 7 variants
+                     (base, +ADX, +Pullback, +Regime, +BE, ALL)
 MODE (env var): normal | heartbeat | test_trade | backtest | report | scan
 Keys come from GitHub Secrets. DEMO server only.
 Educational code, no profit guarantee.
@@ -29,6 +40,11 @@ import sys
 import time
 from datetime import datetime, timezone, timedelta
 import requests
+
+
+def env_bool(name, default="true"):
+    return os.getenv(name, default).lower() != "false"
+
 
 EPIC = "GOLD"
 SCAN_EPICS = [s.strip() for s in os.getenv(
@@ -42,7 +58,7 @@ BUY_RSI = (45, 68)
 SELL_RSI = (32, 55)
 PEAK_RSI_HIGH, PEAK_RSI_LOW = 70, 30
 SL_ATR, TP_ATR = 1.0, 1.5
-MAX_HOLD_MIN = int(os.getenv("MAX_HOLD_MIN", "30"))
+MAX_HOLD_MIN = int(os.getenv("MAX_HOLD_MIN", "60"))
 ENTRY_WINDOW_MIN = int(os.getenv("ENTRY_WINDOW_MIN", "10"))
 MAX_SPREAD = float(os.getenv("MAX_SPREAD", "1.0"))
 SESSION_START, SESSION_END = 7, 20
@@ -58,6 +74,25 @@ MAX_DAILY_LOSS_PCT = float(os.getenv("MAX_DAILY_LOSS_PCT", "2.0"))
 DRY_RUN = os.getenv("DRY_RUN", "true").lower() != "false"
 MODE = os.getenv("MODE", "normal")
 LOG_FILE = "trades_log.csv"
+
+# ---- v10 filters (change "true" to "false" to switch one off) ----
+USE_ADX = env_bool("USE_ADX", "true")
+USE_REGIME = env_bool("USE_REGIME", "true")
+USE_PULLBACK = env_bool("USE_PULLBACK", "true")
+USE_BE = env_bool("USE_BE", "true")
+ADX_MIN = float(os.getenv("ADX_MIN", "20"))
+ATR_MIN_RATIO = float(os.getenv("ATR_MIN_RATIO", "0.7"))
+ATR_MAX_RATIO = float(os.getenv("ATR_MAX_RATIO", "2.0"))
+PULLBACK_ATR = float(os.getenv("PULLBACK_ATR", "0.3"))
+PULLBACK_BARS = int(os.getenv("PULLBACK_BARS", "4"))
+BE_TRIGGER_R = float(os.getenv("BE_TRIGGER_R", "1.0"))
+BE_LOCK_R = float(os.getenv("BE_LOCK_R", "0.1"))
+MAX_TRADES_DAY = int(os.getenv("MAX_TRADES_DAY", "4"))
+MAX_LOSS_STREAK = int(os.getenv("MAX_LOSS_STREAK", "2"))
+BT_CANDLES = int(os.getenv("BT_CANDLES", "4000"))
+
+LIVE_CFG = {"adx": USE_ADX, "regime": USE_REGIME, "pullback": USE_PULLBACK,
+            "be": USE_BE, "hold": MAX_HOLD_MIN}
 
 BASE = "https://demo-api-capital.backend-capital.com"   # DEMO server
 
@@ -133,22 +168,47 @@ def parse_t(t):
     return datetime.fromisoformat(t[:19]).replace(tzinfo=timezone.utc)
 
 
+def _conv(c):
+    def mid(k):
+        return (c[k]["bid"] + c[k]["ask"]) / 2
+    return {
+        "t": c.get("snapshotTimeUTC") or c.get("snapshotTime"),
+        "o": mid("openPrice"),
+        "c": mid("closePrice"),
+        "h": mid("highPrice"),
+        "l": mid("lowPrice"),
+        "spread": c["closePrice"]["ask"] - c["closePrice"]["bid"],
+    }
+
+
 def get_candles(resolution, count=150, epic=None):
     data = api("GET", f"/api/v1/prices/{epic or EPIC}",
                params={"resolution": resolution, "max": count})
-    out = []
-    for c in data["prices"][:-1]:            # drop the still-open candle
-        def mid(k, c=c):
-            return (c[k]["bid"] + c[k]["ask"]) / 2
-        out.append({
-            "t": c.get("snapshotTimeUTC") or c.get("snapshotTime"),
-            "o": mid("openPrice"),
-            "c": mid("closePrice"),
-            "h": mid("highPrice"),
-            "l": mid("lowPrice"),
-            "spread": c["closePrice"]["ask"] - c["closePrice"]["bid"],
-        })
-    return out
+    return [_conv(c) for c in data["prices"][:-1]]   # drop the open candle
+
+
+def get_history(resolution, total, epic=None):
+    """Up to `total` closed candles, paging backwards 1000 at a time."""
+    chunks, seen, got, to = [], set(), 0, None
+    for _ in range(8):
+        params = {"resolution": resolution, "max": 1000}
+        if to:
+            params["to"] = to
+        data = api("GET", f"/api/v1/prices/{epic or EPIC}", params=params)
+        rows = [_conv(c) for c in data["prices"]]
+        if to is None:
+            rows = rows[:-1]                   # drop the open candle
+        rows = [r for r in rows if r["t"] not in seen]
+        if not rows:
+            break
+        seen.update(r["t"] for r in rows)
+        chunks.append(rows)
+        got += len(rows)
+        if got >= total:
+            break
+        to = rows[0]["t"][:19]
+    out = [r for ch in reversed(chunks) for r in ch]
+    return out[-total:]
 
 
 def ema(values, n):
@@ -157,6 +217,16 @@ def ema(values, n):
     for v in values[n:]:
         e = v * k + e * (1 - k)
     return e
+
+
+def ema_series(values, n):
+    k = 2 / (n + 1)
+    e = sum(values[:n]) / n
+    out = [None] * (n - 1) + [e]
+    for v in values[n:]:
+        e = v * k + e * (1 - k)
+        out.append(e)
+    return out
 
 
 def rsi_last(closes, n):
@@ -177,21 +247,94 @@ def atr(candles, n):
     for i in range(1, len(candles)):
         h, l, pc = candles[i]["h"], candles[i]["l"], candles[i - 1]["c"]
         trs.append(max(h - l, abs(h - pc), abs(l - pc)))
-    return sum(trs[-n:]) / n
+    t = trs[-n:]
+    return sum(t) / len(t)
 
 
-def entry_signal(c15):
+def _dx(tr_s, p_s, m_s):
+    if tr_s == 0:
+        return 0.0
+    pdi, mdi = 100 * p_s / tr_s, 100 * m_s / tr_s
+    s = pdi + mdi
+    return 0.0 if s == 0 else 100 * abs(pdi - mdi) / s
+
+
+def adx_last(candles, n=14):
+    """Wilder ADX of the last candle, or None if not enough data."""
+    if len(candles) < 2 * n + 2:
+        return None
+    trs, pdm, mdm = [], [], []
+    for i in range(1, len(candles)):
+        h, l = candles[i]["h"], candles[i]["l"]
+        ph, pl, pc = candles[i - 1]["h"], candles[i - 1]["l"], \
+            candles[i - 1]["c"]
+        up, dn = h - ph, pl - l
+        pdm.append(up if (up > dn and up > 0) else 0.0)
+        mdm.append(dn if (dn > up and dn > 0) else 0.0)
+        trs.append(max(h - l, abs(h - pc), abs(l - pc)))
+    tr_s, p_s, m_s = sum(trs[:n]), sum(pdm[:n]), sum(mdm[:n])
+    dxs = [_dx(tr_s, p_s, m_s)]
+    for i in range(n, len(trs)):
+        tr_s = tr_s - tr_s / n + trs[i]
+        p_s = p_s - p_s / n + pdm[i]
+        m_s = m_s - m_s / n + mdm[i]
+        dxs.append(_dx(tr_s, p_s, m_s))
+    if len(dxs) < n:
+        return None
+    adx = sum(dxs[:n]) / n
+    for v in dxs[n:]:
+        adx = (adx * (n - 1) + v) / n
+    return adx
+
+
+def regime_ok(c15):
+    """ATR not dead and not exploding versus its recent average."""
+    long_atr = atr(c15, 100)
+    if long_atr <= 0:
+        return False
+    ratio = atr(c15, ATR_LEN) / long_atr
+    return ATR_MIN_RATIO <= ratio <= ATR_MAX_RATIO
+
+
+def pullback_ok(c15, e20s, sig):
+    """Price touched the EMA20 zone within the last PULLBACK_BARS candles."""
+    tol = PULLBACK_ATR * atr(c15, ATR_LEN)
+    for k in range(1, PULLBACK_BARS + 1):
+        e = e20s[-k]
+        if e is None:
+            continue
+        if sig == "BUY" and c15[-k]["l"] <= e + tol:
+            return True
+        if sig == "SELL" and c15[-k]["h"] >= e - tol:
+            return True
+    return False
+
+
+def entry_signal(c15, cfg=None):
+    cfg = cfg or LIVE_CFG
     closes = [x["c"] for x in c15]
     last = c15[-1]
-    e20, e50 = ema(closes, EMA_FAST), ema(closes, EMA_SLOW)
+    e20s = ema_series(closes, EMA_FAST)
+    e20, e50 = e20s[-1], ema(closes, EMA_SLOW)
     r = rsi_last(closes, RSI_LEN)
     bullish = last["c"] > last["o"]
+    sig = None
     if last["c"] > e20 > e50 and bullish and BUY_RSI[0] <= r <= BUY_RSI[1]:
-        return "BUY"
-    if last["c"] < e20 < e50 and (not bullish) \
+        sig = "BUY"
+    elif last["c"] < e20 < e50 and (not bullish) \
             and SELL_RSI[0] <= r <= SELL_RSI[1]:
-        return "SELL"
-    return None
+        sig = "SELL"
+    if not sig:
+        return None
+    if cfg["adx"]:
+        ax = adx_last(c15)
+        if ax is None or ax < ADX_MIN:
+            return None
+    if cfg["regime"] and not regime_ok(c15):
+        return None
+    if cfg["pullback"] and not pullback_ok(c15, e20s, sig):
+        return None
+    return sig
 
 
 def m15_state(closes):
@@ -321,6 +464,24 @@ def today_pnl():
     return None if trades is None else sum(p for _, _, p in trades)
 
 
+def day_limit_reason():
+    """'' = ok to trade, text = daily trade-count / loss-streak limit hit."""
+    trades = today_trades()
+    if trades is None:
+        return ""
+    if len(trades) >= MAX_TRADES_DAY:
+        return f"max {MAX_TRADES_DAY} trades per day reached"
+    streak = 0
+    for _, _, p in sorted(trades, key=lambda x: x[0], reverse=True):
+        if p < 0:
+            streak += 1
+        else:
+            break
+    if streak >= MAX_LOSS_STREAK:
+        return f"{streak} losses in a row today"
+    return ""
+
+
 def calc_size(atr_value, balance):
     if not balance:
         return SIZE
@@ -360,12 +521,50 @@ def held_minutes(pos):
         return 0
 
 
+def move_to_breakeven(p):
+    """After +BE_TRIGGER_R profit, move the stop to entry (+BE_LOCK_R)."""
+    pos, mk = p["position"], p.get("market", {})
+    try:
+        d = pos["direction"]
+        level = float(pos["level"])
+        stop = float(pos["stopLevel"])
+        px = float(mk["bid"] if d == "BUY" else mk["offer"])
+    except (KeyError, TypeError, ValueError):
+        return
+    sign = 1 if d == "BUY" else -1
+    risk = sign * (level - stop)
+    if risk <= 0:
+        return                      # stop already at/after entry
+    if sign * (px - level) < BE_TRIGGER_R * risk:
+        return
+    new_stop = round(level + sign * BE_LOCK_R * risk, 2)
+    body = {"stopLevel": new_stop}
+    tp = pos.get("profitLevel") or pos.get("limitLevel")
+    if tp:
+        body["profitLevel"] = tp
+    try:
+        api("PUT", f"/api/v1/positions/{pos['dealId']}", json=body)
+        notify(f"Breakeven: {d} {EPIC} stop moved to {new_stop}")
+        log_row("BREAKEVEN", d, f"{px:.2f}", pos.get("size", ""),
+                f"stop -> {new_stop}")
+    except Exception as e:
+        key = f"BE_FAIL {pos['dealId']}"
+        if already_logged(key):
+            print(f"Breakeven update failed again: {e}")
+        else:
+            notify(f"Breakeven update failed: {e}\n"
+                   f"(set USE_BE to false if this repeats)")
+            log_row("BE_FAIL", d, "", "", key)
+
+
 def manage_exits(positions):
     c5 = get_candles(RES_EXIT)
     r5 = rsi_last([x["c"] for x in c5], RSI_LEN)
     for p in positions:
         pos = p["position"]
         d = pos["direction"]
+        if USE_BE:
+            move_to_breakeven(p)
         reason = None
         if d == "BUY" and r5 >= PEAK_RSI_HIGH:
             reason = f"peak reached (M5 RSI {r5:.0f})"
@@ -420,7 +619,13 @@ def scan_market(snapshot=False):
             r = rsi_last(closes, RSI_LEN)
             a = atr(c15, ATR_LEN)
             if snapshot:
+                ax = adx_last(c15)
                 lines.append(f"{ep}: {price:.2f} | M15 {m15_state(closes)} | "
+                             f"H1 {trend} | RSI {r:.0f} | "
+                             f"ADX {ax:.0f} | "
+                             f"ATR {100 * a / price:.2f}%"
+                             if ax is not None else
+                             f"{ep}: {price:.2f} | M15 {m15_state(closes)} | "
                              f"H1 {trend} | RSI {r:.0f} | "
                              f"ATR {100 * a / price:.2f}%")
                 continue
@@ -473,9 +678,11 @@ def heartbeat(c15):
         h1 = h1_trend(get_candles(RES_TREND))
     except Exception:
         h1 = "?"
+    ax = adx_last(c15)
     bal, pnl = get_balance(), today_pnl()
     notify(f"Bot alive | {EPIC} {closes[-1]:.2f} | M15 {m15_state(closes)} | "
            f"H1 {h1} | RSI {rsi_last(closes, RSI_LEN):.0f} | "
+           f"ADX {'?' if ax is None else f'{ax:.0f}'} | "
            f"ATR {atr(c15, ATR_LEN):.2f} | balance {bal} | "
            f"today P/L {pnl} | can_enter={can_enter_time(now)} | "
            f"dry_run={DRY_RUN}\n{todays_events_text(now)}")
@@ -501,20 +708,15 @@ def test_trade(c15):
     notify(f"Test trade OK (demo): opened with SL+TP and closed {SIZE} {EPIC}.")
 
 
-def backtest():
-    """Replay the strategy on the last ~1000 M15 candles (approximate)."""
-    c15 = get_candles(RES_ENTRY, 1000)
-    c1h = get_candles(RES_TREND, 1000)
-    trend_at = {}
-    for i in range(EMA_SLOW + 5, len(c1h)):
-        trend_at[parse_t(c1h[i]["t"])] = h1_trend(c1h[max(0, i - 149):i + 1])
-
-    hold_c = max(1, MAX_HOLD_MIN // ENTRY_MIN)
-    results, i = [], EMA_SLOW + 20
+# ---------------- backtest (compares variants) ----------------
+def simulate(c15, trend_at, cfg):
+    """Replay the strategy; returns a list of trade results in R."""
+    hold_c = max(1, cfg["hold"] // ENTRY_MIN)
+    results, i = [], 110
     while i < len(c15) - 1:
         close_t = parse_t(c15[i]["t"]) + timedelta(minutes=ENTRY_MIN)
         w = c15[max(0, i - 148):i + 1]
-        sig = entry_signal(w) if can_enter_time(close_t) else None
+        sig = entry_signal(w, cfg) if can_enter_time(close_t) else None
         if sig:
             boundary = close_t.replace(minute=0, second=0, microsecond=0)
             tr = trend_at.get(boundary - timedelta(hours=1))
@@ -526,38 +728,78 @@ def backtest():
         a = atr(w, ATR_LEN)
         entry, sl, tp = c15[i]["c"], SL_ATR * a, TP_ATR * a
         d = 1 if sig == "BUY" else -1
+        stop = entry - d * sl
+        be_done = False
         pnl, end = None, min(i + hold_c, len(c15) - 1)
         for j in range(i + 1, end + 1):
             cj = c15[j]
-            hit_sl = cj["l"] <= entry - sl if d == 1 else cj["h"] >= entry + sl
+            hit_sl = cj["l"] <= stop if d == 1 else cj["h"] >= stop
             hit_tp = cj["h"] >= entry + tp if d == 1 else cj["l"] <= entry - tp
-            if hit_sl:
-                pnl, end = -sl, j
+            if hit_sl:                       # stop checked first (pessimistic)
+                pnl, end = d * (stop - entry), j
                 break
             if hit_tp:
                 pnl, end = tp, j
                 break
+            if cfg["be"] and not be_done:
+                reach = cj["h"] >= entry + BE_TRIGGER_R * sl if d == 1 \
+                    else cj["l"] <= entry - BE_TRIGGER_R * sl
+                if reach:                    # applies from the next candle
+                    stop = entry + d * BE_LOCK_R * sl
+                    be_done = True
         if pnl is None:
             pnl = d * (c15[end]["c"] - entry)
         pnl -= c15[i]["spread"]
         results.append(pnl / sl)
         i = end + 1
+    return results
 
+
+def fmt_stats(name, results):
     if not results:
-        notify("Backtest: no trades in the period.")
-        return
+        return f"{name}: no trades"
     wins = [r for r in results if r > 0]
     gross_loss = abs(sum(r for r in results if r < 0))
+    pf = (sum(wins) / gross_loss) if gross_loss else float("inf")
     streak = worst = 0
     for r in results:
         streak = streak + 1 if r <= 0 else 0
         worst = max(worst, streak)
-    pf = (sum(wins) / gross_loss) if gross_loss else float("inf")
-    notify(f"Backtest {EPIC} M15 ({c15[0]['t'][:10]} -> {c15[-1]['t'][:10]})\n"
-           f"Trades: {len(results)} | Win rate: {100 * len(wins) / len(results):.0f}%\n"
-           f"Total: {sum(results):+.1f}R | Avg: {sum(results) / len(results):+.2f}R\n"
-           f"Profit factor: {pf:.2f} | Max losing streak: {worst}\n"
-           f"(approximate: M15 candles only, spread included)")
+    return (f"{name}: {len(results)}t | win {100 * len(wins) / len(results):.0f}%"
+            f" | {sum(results):+.1f}R | avg {sum(results) / len(results):+.2f}R"
+            f" | PF {pf:.2f} | streak {worst}")
+
+
+def backtest():
+    """Replay ~BT_CANDLES M15 candles and compare the filter variants."""
+    try:
+        c15 = get_history(RES_ENTRY, BT_CANDLES)
+        c1h = get_history(RES_TREND, BT_CANDLES // 4 + 200)
+    except Exception as e:
+        print(f"History paging failed ({e}); using the last 1000 candles.")
+        c15 = get_candles(RES_ENTRY, 1000)
+        c1h = get_candles(RES_TREND, 1000)
+    trend_at = {}
+    for i in range(EMA_SLOW + 5, len(c1h)):
+        trend_at[parse_t(c1h[i]["t"])] = h1_trend(c1h[max(0, i - 149):i + 1])
+
+    h = MAX_HOLD_MIN
+    off = {"adx": False, "regime": False, "pullback": False, "be": False}
+    variants = [
+        ("v8 base 30m", {**off, "hold": 30}),
+        (f"base {h}m", {**off, "hold": h}),
+        ("+ADX", {**off, "adx": True, "hold": h}),
+        ("+Regime", {**off, "regime": True, "hold": h}),
+        ("+Pullback", {**off, "pullback": True, "hold": h}),
+        ("+BE", {**off, "be": True, "hold": h}),
+        ("ALL", {"adx": True, "regime": True, "pullback": True,
+                 "be": True, "hold": h}),
+    ]
+    lines = [fmt_stats(n, simulate(c15, trend_at, c)) for n, c in variants]
+    notify(f"Backtest {EPIC} M15 ({c15[0]['t'][:10]} -> {c15[-1]['t'][:10]}, "
+           f"{len(c15)} candles)\n" + "\n".join(lines) +
+           "\nJudge by avg R and PF, not win rate. Fewer than ~100 trades "
+           "= not reliable. Approximate (M15 candles, spread included).")
 
 
 def main():
@@ -629,6 +871,11 @@ def main():
         notify(f"Daily loss limit reached ({pnl:.2f}). No new trades today.")
         return
 
+    limit = day_limit_reason()
+    if limit:
+        notify(f"Signal {sig} {EPIC} skipped: {limit}.")
+        return
+
     blocked = news_block(now)
     if blocked:
         notify(f"Signal {sig} {EPIC} skipped: news {blocked}.")
@@ -637,9 +884,11 @@ def main():
         print("News calendar unavailable: using the fixed window only.")
 
     a = atr(c15, ATR_LEN)
+    ax = adx_last(c15)
     size = calc_size(a, balance)
     price = c15[-1]["c"]
-    notify(f"Signal {sig} {EPIC} @ {price:.2f} | H1 {trend} | size {size} | "
+    notify(f"Signal {sig} {EPIC} @ {price:.2f} | H1 {trend} | "
+           f"ADX {'?' if ax is None else f'{ax:.0f}'} | size {size} | "
            f"SL {SL_ATR * a:.2f} TP {TP_ATR * a:.2f} | "
            f"spread {spread:.2f} (dry_run={DRY_RUN})")
     detail = f"SL {SL_ATR * a:.2f} TP {TP_ATR * a:.2f} H1 {trend}"
