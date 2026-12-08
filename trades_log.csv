@@ -77,3 +77,4 @@ time_utc,event,direction,price,size,detail
 2026-12-04 18:24:45,SCAN_ALERT,SELL,7297.50,,US500|2026-12-04T18:00:00
 2026-12-04 20:45:45,DAY_SUMMARY,,,,trades 2 | net +1.86 | balance 997.24
 2026-12-07 20:50:33,DAY_SUMMARY,,,,trades 1 | net +1.36 | balance 1000.62
+2026-12-08 20:50:37,DAY_SUMMARY,,,,trades 0 | net +0.00 | balance 1000.62
