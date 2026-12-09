@@ -82,3 +82,4 @@ time_utc,event,direction,price,size,detail
 2026-12-09 16:46:42,OPEN,BUY,3787.73,0.45,SL 11.17 TP 16.75 H1 UP
 2026-12-09 18:06:39,CLOSE,BUY,,0.45,time limit (60 min) | upl -3.69
 2026-12-09 19:08:44,SCAN_ALERT,BUY,45.97,,SILVER|2026-12-09T18:45:00
+2026-12-09 21:03:00,DAY_SUMMARY,,,,trades 1 | net -3.68 | balance 996.94
