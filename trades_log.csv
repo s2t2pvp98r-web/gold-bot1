@@ -98,3 +98,4 @@ time_utc,event,direction,price,size,detail
 2026-12-16 16:01:46,SCAN_ALERT,SELL,1.07,,EURUSD|2026-12-16T15:45:00
 2026-12-16 16:01:50,BREAKEVEN,SELL,3617.68,0.44,stop -> 3629.61
 2026-12-16 16:01:51,CLOSE,SELL,,0.44,peak reached (M5 RSI 29) | upl 5.38
+2026-12-16 20:33:21,DAY_SUMMARY,,,,trades 2 | net +12.37 | balance 1009.31
